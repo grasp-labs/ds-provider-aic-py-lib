@@ -1,0 +1,282 @@
+"""
+**File:** ``test_platinum.py``
+**Region:** ``tests/dataset/datalake/test_platinum``
+
+Unit tests for the read-only AIC platinum view.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+from unittest.mock import MagicMock
+from uuid import UUID
+
+import pytest
+from ds_protocol_http_py_lib.enums import AuthType
+from ds_resource_plugin_py_lib.common.resource.dataset.errors import ReadError
+from ds_resource_plugin_py_lib.common.resource.errors import NotSupportedError
+from ds_resource_plugin_py_lib.common.resource.linked_service.errors import ConnectionError
+
+from ds_provider_aic_py_lib.dataset.datalake import (
+    AICPlatinumDataset,
+    AICPlatinumDatasetSettings,
+    PlatinumGoldSource,
+    PlatinumReadSettings,
+    PlatinumViewSettings,
+)
+from ds_provider_aic_py_lib.dataset.datalake.utils.view import compile_platinum_query
+from ds_provider_aic_py_lib.enums import ResourceType
+from ds_provider_aic_py_lib.linked_service.identity import (
+    AICIdentityLinkedService,
+    AICIdentityLinkedServiceSettings,
+    AICIdentityOAuth2AuthSettings,
+)
+
+EMPLOYEES = UUID("11111111-1111-4111-8111-111111111111")
+TRANSACTIONS = UUID("22222222-2222-4222-8222-222222222222")
+VIEW = """
+SELECT e.employee_id, e.name, t.amount
+FROM employees e
+JOIN transactions t ON t.employee_id = e.employee_id
+""".strip()
+READ = "SELECT name, amount FROM platinum WHERE amount > 10 ORDER BY employee_id"
+
+
+def _pair() -> list[tuple[str, str]]:
+    return [("employees", str(EMPLOYEES)), ("transactions", str(TRANSACTIONS))]
+
+
+def _service() -> AICIdentityLinkedService:
+    service = AICIdentityLinkedService(
+        id=UUID("3c0ff9f2-b261-5cb2-b46c-1e5d9672a754"),
+        name="aic-identity",
+        version="v1.0.0",
+        settings=AICIdentityLinkedServiceSettings(
+            auth_type=AuthType.OAUTH2,
+            oauth2=AICIdentityOAuth2AuthSettings(client_id="client", client_secret="secret"),
+        ),
+    )
+    service._session = MagicMock()
+    return service
+
+
+def _sources() -> list[PlatinumGoldSource]:
+    return [
+        PlatinumGoldSource(alias="employees", dataset_id=EMPLOYEES),
+        PlatinumGoldSource(alias="transactions", dataset_id=TRANSACTIONS),
+    ]
+
+
+def _response(payload: dict[str, object]) -> MagicMock:
+    response = MagicMock()
+    response.json.return_value = payload
+    response.text = json.dumps(payload)
+    return response
+
+
+def _page(rows: list[list[object]], *, truncated: bool) -> dict[str, object]:
+    return {
+        "columns": [{"name": "n", "type": "BIGINT"}],
+        "rows": rows,
+        "row_count": len(rows),
+        "truncated": truncated,
+        "elapsed_ms": 1,
+    }
+
+
+def _dataset(**overrides: object) -> AICPlatinumDataset:
+    read = overrides.pop("read", PlatinumReadSettings(sql=READ))
+    view = overrides.pop("view", PlatinumViewSettings(sql=VIEW))
+    sources = overrides.pop("sources", _sources())
+    settings = AICPlatinumDatasetSettings(
+        sources=sources,  # type: ignore[arg-type]
+        view=view,  # type: ignore[arg-type]
+        primary_key_fields=["employee_id"],
+        read=read,  # type: ignore[arg-type]
+    )
+    return AICPlatinumDataset(
+        id=UUID("33333333-3333-4333-8333-333333333333"),
+        name="employee-spend",
+        version="v1.0.0",
+        linked_service=_service(),
+        settings=settings,
+    )
+
+
+def test_read_posts_the_view_under_the_caller_select() -> None:
+    """Aliases become gold ids. The caller SELECT stays on platinum."""
+    dataset = _dataset()
+    dataset.linked_service.connection.post.return_value = _response(_page([[1]], truncated=False))
+
+    dataset.read()
+
+    posted = dataset.linked_service.connection.post.call_args.kwargs["json"]["sql"]
+    assert posted == (
+        "WITH platinum AS (\n"
+        "SELECT e.employee_id, e.name, t.amount\n"
+        f'FROM gold."{EMPLOYEES}" e\n'
+        f'JOIN gold."{TRANSACTIONS}" t ON t.employee_id = e.employee_id\n'
+        ")\n"
+        "SELECT name, amount FROM platinum WHERE amount > 10 ORDER BY employee_id"
+    )
+    assert "pagination" not in dataset.checkpoint
+    assert dataset.operation.success is True
+
+
+def test_compile_rewrites_qualifiers_and_keeps_string_literals() -> None:
+    """A qualifier uses the gold id. A quoted id inside a string stays text."""
+    other = "99999999-9999-4999-8999-999999999999"
+    sql = compile_platinum_query(
+        f"SELECT employees.employee_id FROM employees WHERE note = 'gold.\"{other}\"'",
+        "SELECT employee_id FROM platinum",
+        [("employees", str(EMPLOYEES))],
+    )
+    assert f'gold."{EMPLOYEES}".employee_id' in sql
+    assert f'FROM gold."{EMPLOYEES}"' in sql
+    assert f"note = 'gold.\"{other}\"'" in sql
+
+
+def test_compile_accepts_a_declared_quoted_gold_id() -> None:
+    """The view may name a source by its gold id as well as by its alias."""
+    sql = compile_platinum_query(
+        f'SELECT employee_id FROM gold."{EMPLOYEES}"',
+        "SELECT employee_id FROM platinum",
+        [("employees", str(EMPLOYEES))],
+    )
+    assert f'gold."{EMPLOYEES}"' in sql
+
+
+@pytest.mark.parametrize(
+    ("view", "read", "sources", "match"),
+    [
+        ("", READ, [("employees", str(EMPLOYEES))], "view SQL is required"),
+        (VIEW, "  ", [("employees", str(EMPLOYEES))], "SQL is required"),
+        (VIEW, READ, [], "at least one gold source"),
+        (VIEW, READ, [("gold", str(EMPLOYEES))], "cannot be used"),
+        (VIEW, READ, [("1bad", str(EMPLOYEES))], "cannot be used"),
+        (VIEW, READ, [("employees", str(EMPLOYEES)), ("Employees", str(TRANSACTIONS))], "more than once"),
+        (VIEW, READ, [("employees", "  ")], "needs a gold dataset id"),
+        ("SELECT 1 FROM gold", READ, [("employees", str(EMPLOYEES))], "source alias"),
+        (f'SELECT 1 FROM gold."{TRANSACTIONS}"', READ, [("employees", str(EMPLOYEES))], "not one of its sources"),
+        ('SELECT 1 FROM silver."abc"', READ, [("employees", str(EMPLOYEES))], "not one of its sources"),
+        (VIEW, "WITH recent AS (SELECT 1) SELECT * FROM platinum", _pair(), "one SELECT"),
+        (VIEW, "SELECT 1", _pair(), "must select from platinum"),
+        (VIEW, "SELECT * FROM platinum JOIN gold g ON true", _pair(), "not in the read"),
+        (VIEW, f'SELECT * FROM platinum JOIN gold."{EMPLOYEES}" g ON true', _pair(), "not in the read"),
+        (VIEW, "SELECT * FROM platinum JOIN employees e ON true", _pair(), "not in the read"),
+    ],
+)
+def test_compile_rejects_a_broken_contract(view: str, read: str, sources: list[tuple[str, str]], match: str) -> None:
+    """The view, its sources, and the read are one contract."""
+    with pytest.raises(ReadError, match=match):
+        compile_platinum_query(view, read, sources)
+
+
+def test_read_requires_sql() -> None:
+    """read() does not invent a statement."""
+    dataset = _dataset(read=None)
+    with pytest.raises(ReadError, match="SQL is required"):
+        dataset.read()
+
+
+def test_read_warns_when_later_pages_have_no_order_by(caplog: pytest.LogCaptureFixture) -> None:
+    """A multi-page read without ORDER BY warns once and still returns the rows."""
+    dataset = _dataset(read=PlatinumReadSettings(sql="SELECT name FROM platinum"))
+    dataset.linked_service.connection.post.side_effect = [
+        _response(_page([[1]], truncated=True)),
+        _response(_page([[2]], truncated=False)),
+    ]
+
+    with caplog.at_level(logging.WARNING):
+        dataset.read()
+
+    assert dataset.output["n"].tolist() == [1, 2]
+    assert caplog.text.count("without ORDER BY") == 1
+    assert dataset.checkpoint.get("pagination") is None
+
+
+def test_read_keeps_partial_output_when_a_later_page_fails() -> None:
+    """A failed later page leaves the rows already fetched and the next offset."""
+    dataset = _dataset()
+    dataset.linked_service.connection.post.side_effect = [
+        _response(_page([[3]], truncated=True)),
+        ConnectionError(message="fetch down"),
+    ]
+
+    with pytest.raises(ReadError, match="fetch down"):
+        dataset.read()
+
+    assert dataset.output["n"].tolist() == [3]
+    assert dataset.checkpoint["pagination"] == {"offset": 1}
+    assert dataset.operation.success is False
+
+
+def test_read_raises_when_a_truncated_page_has_no_rows() -> None:
+    """A truncated page with no continuation fails and keeps the checkpoint."""
+    dataset = _dataset()
+    dataset.checkpoint = {"pagination": {"offset": 4}}
+    dataset.linked_service.connection.post.return_value = _response(_page([], truncated=True))
+
+    with pytest.raises(ReadError, match="no rows to continue"):
+        dataset.read()
+
+    assert dataset.checkpoint["pagination"] == {"offset": 4}
+    posted = dataset.linked_service.connection.post.call_args.kwargs["json"]["sql"]
+    assert "OFFSET 4" in posted
+
+
+def test_fresh_read_sends_cache_control() -> None:
+    """fresh asks fetch to skip its cache."""
+    dataset = _dataset(read=PlatinumReadSettings(sql=READ, fresh=True))
+    dataset.linked_service.connection.post.return_value = _response(_page([[1]], truncated=False))
+
+    dataset.read()
+
+    headers = dataset.linked_service.connection.post.call_args.kwargs["headers"]
+    assert headers["Cache-Control"] == "no-cache"
+
+
+def test_read_wraps_a_bad_later_page_and_keeps_earlier_rows() -> None:
+    """A page that cannot be deserialized is still a ReadError after partial output."""
+    dataset = _dataset()
+    dataset.linked_service.connection.post.side_effect = [
+        _response(_page([[1]], truncated=True)),
+        _response({"columns": [{"name": "n", "type": "BIGINT"}], "rows": "nope", "truncated": False, "row_count": 0}),
+    ]
+
+    with pytest.raises(ReadError, match="rows"):
+        dataset.read()
+
+    assert dataset.output["n"].tolist() == [1]
+    assert dataset.checkpoint["pagination"] == {"offset": 1}
+
+
+def test_read_rejects_a_non_object_body() -> None:
+    """Fetch must return a JSON object."""
+    dataset = _dataset()
+    response = MagicMock()
+    response.json.return_value = []
+    dataset.linked_service.connection.post.return_value = response
+
+    with pytest.raises(ReadError, match="not an object"):
+        dataset.read()
+
+
+def test_list_and_mutations_are_not_supported() -> None:
+    """A platinum dataset is a view. It does not publish rows or list the catalog."""
+    dataset = _dataset()
+    for method in ("list", "create", "update", "upsert", "delete", "purge", "rename"):
+        with pytest.raises(NotSupportedError):
+            getattr(dataset, method)()
+
+
+def test_close_and_type() -> None:
+    """The dataset closes the identity session and names its resource type."""
+    dataset = _dataset()
+    dataset.linked_service._http.close = MagicMock()
+    assert dataset.type == ResourceType.DATASET_PLATINUM
+    assert dataset.supports_checkpoint is True
+    assert dataset.serializer is None
+    dataset.close()
+    dataset.linked_service._http.close.assert_called_once()

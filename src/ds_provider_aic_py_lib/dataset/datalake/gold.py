@@ -1,6 +1,6 @@
 """
 **File:** ``gold.py``
-**Region:** ``ds_provider_aic_py_lib/dataset/gold``
+**Region:** ``ds_provider_aic_py_lib/dataset/datalake/gold``
 
 Read-only dataset for an AIC gold table served by the fetch API.
 
@@ -24,9 +24,9 @@ from ds_resource_plugin_py_lib.common.resource.errors import NotSupportedError, 
 from ds_resource_plugin_py_lib.common.serde.deserialize import PandasDeserializer
 from ds_resource_plugin_py_lib.common.serde.serialize import PandasSerializer
 
-from ..enums import HistoryMode, Layer, PublishMode, ResourceType
-from ..linked_service.identity import AICIdentityLinkedService
-from ..serde.deserializer import FetchQueryDeserializer
+from ...enums import HistoryMode, Layer, PublishMode, ResourceType
+from ...linked_service.identity import AICIdentityLinkedService
+from ...serde.deserializer import FetchQueryDeserializer
 from .utils.frame import concat
 from .utils.listing import list_params
 from .utils.sql import has_order_by, qualify, statement

@@ -1,6 +1,6 @@
 package-name: aic
 name: aic
-description: AIC provider for identity sign-in and read-only gold datasets
+description: AIC provider for identity sign-in and read-only datalake datasets
 
 linked_service:
   - name: AIC Identity
@@ -14,4 +14,9 @@ dataset:
     type: ds.resource.dataset.aic-gold
     version: 1.0.0
     description: Read-only gold dataset served by the fetch API
-    class_name: ds_provider_aic_py_lib.dataset.gold.AICGoldDataset
+    class_name: ds_provider_aic_py_lib.dataset.datalake.gold.AICGoldDataset
+  - name: AIC Platinum
+    type: ds.resource.dataset.aic-platinum
+    version: 1.0.0
+    description: Read-only view over gold datasets, executed by the fetch API
+    class_name: ds_provider_aic_py_lib.dataset.datalake.platinum.AICPlatinumDataset

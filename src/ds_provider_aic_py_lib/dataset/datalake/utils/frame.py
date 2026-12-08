@@ -1,6 +1,6 @@
 """
 **File:** ``frame.py``
-**Region:** ``ds_provider_aic_py_lib/dataset/utils/frame``
+**Region:** ``ds_provider_aic_py_lib/dataset/datalake/utils/frame``
 
 Combine fetched pages into one frame.
 """

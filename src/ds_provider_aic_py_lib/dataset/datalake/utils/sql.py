@@ -1,6 +1,6 @@
 """
 **File:** ``sql.py``
-**Region:** ``ds_provider_aic_py_lib/dataset/utils/sql``
+**Region:** ``ds_provider_aic_py_lib/dataset/datalake/utils/sql``
 
 Scope a gold statement to one dataset and move a later page with ``OFFSET``.
 """

@@ -1,6 +1,6 @@
 """
 **File:** ``test_gold.py``
-**Region:** ``tests/dataset/test_gold``
+**Region:** ``tests/dataset/datalake/test_gold``
 
 Unit tests for the read-only AIC gold dataset.
 """
@@ -18,8 +18,8 @@ from ds_resource_plugin_py_lib.common.resource.dataset.errors import ListError, 
 from ds_resource_plugin_py_lib.common.resource.errors import NotSupportedError
 from ds_resource_plugin_py_lib.common.resource.linked_service.errors import ConnectionError
 
-from ds_provider_aic_py_lib.dataset.gold import AICGoldDataset, AICGoldDatasetSettings, GoldListSettings, GoldReadSettings
-from ds_provider_aic_py_lib.dataset.utils.sql import has_order_by, statement
+from ds_provider_aic_py_lib.dataset.datalake import AICGoldDataset, AICGoldDatasetSettings, GoldListSettings, GoldReadSettings
+from ds_provider_aic_py_lib.dataset.datalake.utils.sql import has_order_by, statement
 from ds_provider_aic_py_lib.enums import HistoryMode, Layer, PublishMode, ResourceType
 from ds_provider_aic_py_lib.linked_service.identity import (
     AICIdentityLinkedService,
