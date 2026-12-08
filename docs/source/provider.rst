@@ -48,6 +48,25 @@ clears it.
 ``create``, ``update``, ``upsert``, ``delete``, ``purge``, and ``rename``
 raise ``NotSupportedError``. ``serializer`` is ``None``.
 
+Platinum dataset
+----------------
+
+``AICPlatinumDataset`` is a view over gold datasets. Gold stays one entity.
+Joins belong in the view. Fetch still runs the query. The settings are the
+whole definition:
+
+* ``sources`` names each gold dataset and the alias the view SQL uses.
+  ``read()`` rewrites that alias to ``gold."<dataset id>"``.
+* ``view.sql`` is the SELECT that defines the relation.
+* ``primary_key_fields`` is the grain of that relation. It is stored, not
+  applied as an ``ORDER BY``.
+* ``read.sql`` is the caller's SELECT. It names the relation ``platinum``.
+
+``read()`` posts ``WITH platinum AS ( <view> ) <read>`` to ``POST /query/``
+and follows truncated pages the same way a gold read does. ``list`` and the
+mutation methods raise ``NotSupportedError``. The fetch catalog is listed
+from a gold dataset.
+
 Examples
 --------
 
@@ -57,3 +76,4 @@ and dataset directly.
 .. code-block:: bash
 
    uv run --extra dev python examples/03_dataset_gold_read.py
+   uv run --extra dev python examples/06_dataset_platinum_read.py

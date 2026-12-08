@@ -19,12 +19,12 @@ from dotenv import load_dotenv
 from ds_common_logger_py_lib import Logger
 from ds_protocol_http_py_lib.enums import AuthType
 
-from ds_provider_aic_py_lib.dataset.gold import AICGoldDataset, AICGoldDatasetSettings, GoldListSettings
+from ds_provider_aic_py_lib.dataset.datalake import AICGoldDataset, AICGoldDatasetSettings, GoldListSettings
 from ds_provider_aic_py_lib.enums import HistoryMode, Layer, PublishMode
 from ds_provider_aic_py_lib.linked_service.identity import (
     AICIdentityLinkedService,
     AICIdentityLinkedServiceSettings,
-    AICIdentityOAuth2AuthSettings,
+    AICIdentityBearerAuthSettings,
 )
 
 load_dotenv()
@@ -39,10 +39,9 @@ def main() -> None:
         name="example-aic-identity",
         version="v1.0.0",
         settings=AICIdentityLinkedServiceSettings(
-            auth_type=AuthType.OAUTH2,
-            oauth2=AICIdentityOAuth2AuthSettings(
-                client_id=os.environ["AIC_CLIENT_ID"],
-                client_secret=os.environ["AIC_CLIENT_SECRET"],
+            bearer=AICIdentityBearerAuthSettings(
+                username=os.environ["AIC_USERNAME"],
+                password=os.environ["AIC_PASSWORD"],
             ),
         ),
     )

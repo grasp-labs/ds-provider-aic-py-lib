@@ -30,7 +30,7 @@ from dotenv import load_dotenv
 from ds_common_logger_py_lib import Logger
 from ds_resource_plugin_py_lib.common.resource.dataset.errors import ReadError
 
-from ds_provider_aic_py_lib.dataset.gold import AICGoldDataset, AICGoldDatasetSettings, GoldReadSettings
+from ds_provider_aic_py_lib.dataset.datalake import AICGoldDataset, AICGoldDatasetSettings, GoldReadSettings
 from ds_provider_aic_py_lib.enums import HistoryMode, PublishMode
 from ds_provider_aic_py_lib.linked_service.identity import (
     AICIdentityBearerAuthSettings,
