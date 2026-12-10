@@ -94,6 +94,7 @@ def _dataset(**overrides: object) -> AICPlatinumDataset:
         view=view,  # type: ignore[arg-type]
         primary_key_fields=["employee_id"],
         read=read,  # type: ignore[arg-type]
+        validate_view=bool(overrides.pop("validate_view", False)),
     )
     return AICPlatinumDataset(
         id=UUID("33333333-3333-4333-8333-333333333333"),
@@ -563,3 +564,87 @@ def test_view_accepts_scalar_functions_named_like_write_words() -> None:
     compile_platinum_query("select truncate(a, 2), insert(b, 1, 2, 'x') from emp", "select * from platinum", SRC)
     with pytest.raises(ReadError, match="cannot write"):
         compile_platinum_query("with t as (truncate emp) select 1 from emp", "select * from platinum", SRC)
+
+
+def _columns(*names: str) -> MagicMock:
+    return _response({"sql": "x", "datasets": [], "columns": [{"name": name, "type": "BIGINT"} for name in names]})
+
+
+def test_validate_view_runs_before_the_first_page() -> None:
+    """Fetch binds the view first, reads no data, and the read follows."""
+    dataset = _dataset(validate_view=True)
+    post = dataset.linked_service.connection.post
+    post.side_effect = [_columns("employee_id", "name"), _response(_page([[1]], truncated=False))]
+
+    dataset.read()
+
+    first, second = post.call_args_list
+    assert first.kwargs["url"].endswith("/query/validate/")
+    assert first.kwargs["json"]["sql"].endswith(")\nSELECT * FROM platinum")
+    assert second.kwargs["url"].endswith("/query/")
+    assert dataset.output["n"].tolist() == [1]
+
+
+def test_validate_view_rejects_a_primary_key_that_is_not_a_view_column() -> None:
+    """primary_key_fields must be columns of the view. No page is read."""
+    dataset = _dataset(validate_view=True)
+    post = dataset.linked_service.connection.post
+    post.side_effect = [_columns("name", "amount")]
+
+    with pytest.raises(ReadError, match=r"primary_key_fields.*employee_id"):
+        dataset.read()
+
+    assert post.call_count == 1
+
+
+def test_validate_view_compares_column_names_without_case() -> None:
+    """DuckDB column names are case-insensitive."""
+    dataset = _dataset(validate_view=True)
+    dataset.linked_service.connection.post.side_effect = [
+        _columns("EMPLOYEE_ID"),
+        _response(_page([[1]], truncated=False)),
+    ]
+    dataset.read()
+
+
+def test_validate_view_maps_a_fetch_error_and_reads_no_page() -> None:
+    """A rejected view fails as ReadError before any data request."""
+    dataset = _dataset(validate_view=True)
+    post = dataset.linked_service.connection.post
+    post.side_effect = [ConnectionError(message="unknown dataset")]
+
+    with pytest.raises(ReadError, match="unknown dataset"):
+        dataset.read()
+
+    assert post.call_count == 1
+
+
+def test_validate_view_rejects_a_response_without_columns() -> None:
+    """The validation body is checked, not trusted."""
+    dataset = _dataset(validate_view=True)
+    dataset.linked_service.connection.post.side_effect = [_response({"sql": "x"})]
+    with pytest.raises(ReadError, match="no column list"):
+        dataset.read()
+
+
+def test_resumed_read_skips_validation() -> None:
+    """A checkpoint means the statement was accepted once. Go straight to the page."""
+    dataset = _dataset(validate_view=True)
+    dataset.checkpoint = {"pagination": {"offset": 5}}
+    post = dataset.linked_service.connection.post
+    post.return_value = _response(_page([[6]], truncated=False))
+
+    dataset.read()
+
+    assert post.call_count == 1
+    assert post.call_args.kwargs["url"].endswith("/query/")
+
+
+def test_validate_view_is_on_by_default() -> None:
+    """The setting defaults to validating, and can be turned off."""
+    settings = AICPlatinumDatasetSettings(
+        sources=_sources(),
+        view=PlatinumViewSettings(sql=VIEW),
+        primary_key_fields=["employee_id"],
+    )
+    assert settings.validate_view is True

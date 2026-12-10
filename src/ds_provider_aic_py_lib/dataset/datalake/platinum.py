@@ -90,6 +90,14 @@ class AICPlatinumDatasetSettings(DatasetSettings):
     read: PlatinumReadSettings | None = None
     """SELECT over ``platinum``. Required when reading."""
 
+    validate_view: bool = True
+    """Before the first page, ask fetch to bind the view (``POST /query/validate/``).
+
+    Fetch reads no data for this. It reports an unknown dataset or column
+    before any page is read, and the result columns let ``read()`` check
+    ``primary_key_fields``. A resumed read skips it.
+    """
+
 
 AICPlatinumDatasetSettingsType = TypeVar("AICPlatinumDatasetSettingsType", bound=AICPlatinumDatasetSettings)
 AICIdentityLinkedServiceType = TypeVar("AICIdentityLinkedServiceType", bound=AICIdentityLinkedService[Any])
@@ -161,6 +169,8 @@ class AICPlatinumDataset(
             if offset < 0:
                 raise ReadError(message="The saved pagination offset is negative.")
         ordered = has_order_by(self.settings.read.sql)
+        if self.settings.validate_view and offset == 0:
+            self._validate_view()
 
         frames = []
         warned = False
@@ -223,13 +233,32 @@ class AICPlatinumDataset(
         """Release the identity session."""
         self.linked_service.close()
 
+    def _validate_view(self) -> None:
+        """Bind the view in fetch and check that ``primary_key_fields`` are its columns."""
+        sql = compile_platinum_query(
+            self.settings.view.sql,
+            "SELECT * FROM platinum",
+            [(source.alias, str(source.dataset_id)) for source in self.settings.sources],
+        )
+        body = self._post("/query/validate/", sql, self._headers(fresh=False))
+        columns = body.get("columns")
+        if not isinstance(columns, list):
+            raise ReadError(message="Fetch validation returned no column list.")
+        names = {str(column.get("name", "")).lower() for column in columns if isinstance(column, dict)}
+        missing = [field for field in self.settings.primary_key_fields if field.lower() not in names]
+        if missing:
+            raise ReadError(message=f"primary_key_fields are not columns of the view: {', '.join(missing)}.")
+
     def _query(self, sql: str) -> dict[str, Any]:
         fresh = bool(self.settings.read and self.settings.read.fresh)
+        return self._post("/query/", sql, self._headers(fresh))
+
+    def _post(self, path: str, sql: str, headers: dict[str, str]) -> dict[str, Any]:
         try:
             response = self.linked_service.connection.post(
-                url=f"{self.settings.url.rstrip('/')}/query/",
+                url=f"{self.settings.url.rstrip('/')}{path}",
                 json={"sql": sql},
-                headers=self._headers(fresh),
+                headers=headers,
             )
         except ResourceException as exc:
             raise ReadError(message=exc.message, status_code=exc.status_code, details=exc.details) from exc

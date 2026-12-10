@@ -66,6 +66,12 @@ whole definition:
   applied as an ``ORDER BY``.
 * ``read.sql`` is the caller's SELECT. It names the relation ``platinum``.
 
+Before the first page, ``read()`` asks fetch to bind the view with
+``POST /query/validate/``. Fetch reads no data for this. An unknown dataset
+or column fails there, and every ``primary_key_fields`` entry must be a
+column of the view. A resumed read skips this step. Set
+``validate_view=False`` to turn it off.
+
 ``read()`` posts ``WITH platinum AS ( <view> ) <read>`` to ``POST /query/``
 and follows truncated pages the same way a gold read does. ``list`` and the
 mutation methods raise ``NotSupportedError``. The fetch catalog is listed
