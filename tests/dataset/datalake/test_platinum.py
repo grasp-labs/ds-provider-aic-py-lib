@@ -556,3 +556,10 @@ def test_unquoted_gold_id_folds_case_like_the_engine() -> None:
 def test_view_still_accepts_ordinary_sql(view: str) -> None:
     """The scoped CTE and DISTINCT rules do not reject normal views."""
     compile_platinum_query(view, "select * from platinum", SRC)
+
+
+def test_view_accepts_scalar_functions_named_like_write_words() -> None:
+    """truncate(x, 2) is a function call. Only a bare write keyword is a statement."""
+    compile_platinum_query("select truncate(a, 2), insert(b, 1, 2, 'x') from emp", "select * from platinum", SRC)
+    with pytest.raises(ReadError, match="cannot write"):
+        compile_platinum_query("with t as (truncate emp) select 1 from emp", "select * from platinum", SRC)

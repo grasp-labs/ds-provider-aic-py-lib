@@ -164,6 +164,13 @@ _FORBIDDEN = "A platinum statement cannot write or lock rows."
 _WRITE_WORDS = ("insert", "update", "delete", "merge", "truncate")
 
 
+def _writes(tokens: Sequence[_Tok], index: int) -> bool:
+    """Whether a write keyword at ``index`` is a statement, not a call such as ``truncate(x, 2)``."""
+    if not tokens[index].is_word(*_WRITE_WORDS):
+        return False
+    return not (index + 1 < len(tokens) and tokens[index + 1].is_punct("("))
+
+
 def _locks(tokens: Sequence[_Tok], index: int) -> bool:
     """Whether ``FOR UPDATE | NO KEY UPDATE | SHARE | KEY SHARE`` starts at ``index``."""
     if not tokens[index].is_word("for"):
@@ -177,7 +184,7 @@ def _check_shape(tokens: Sequence[_Tok]) -> None:
     for index, token in enumerate(tokens):
         if token.is_punct(";"):
             raise ReadError(message="Only one SQL statement is allowed.")
-        if token.is_word("into", *_WRITE_WORDS) or _locks(tokens, index):
+        if token.is_word("into") or _writes(tokens, index) or _locks(tokens, index):
             raise ReadError(message=_FORBIDDEN)
         if token.is_punct("("):
             depth += 1
