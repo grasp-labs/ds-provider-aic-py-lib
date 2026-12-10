@@ -37,7 +37,11 @@ checkpoint to read from the start. Keep the same SQL in settings. The
 offset is not stored with the statement. A result that spans more than one
 page needs ``ORDER BY``. Fetch does not keep a stable row order without it,
 so later ``OFFSET`` pages can skip or repeat rows. ``read()`` logs a warning
-when it continues such a query, and still returns the rows. A failure keeps
+when it continues such a query, and still returns the rows. Ordering does not
+make pages consistent. Each page runs the whole statement again, and a gold
+commit between two pages can give a result that mixes two versions of the
+data. ``read()`` does not detect this yet. Checking dataset versions across
+pages needs fetch to return them. A failure keeps
 the pages read in that call and stores the next offset in
 ``checkpoint["pagination"]``. A truncated page with no rows to continue from
 raises ``ReadError`` and leaves that checkpoint in place. A finished read
@@ -66,6 +70,14 @@ whole definition:
 and follows truncated pages the same way a gold read does. ``list`` and the
 mutation methods raise ``NotSupportedError``. The fetch catalog is listed
 from a gold dataset.
+
+A platinum dataset stores no data. Every ``read()`` is a live query against
+fetch, run with the caller's own grants. The source checks in this library
+catch a malformed definition early. They are not access control, which
+belongs to fetch. A view reads only its declared gold datasets and the CTEs
+it defines. It cannot read another platinum view. Table functions such as
+``read_csv`` are rejected. The paging limit above applies here too: a read
+that spans several pages can mix dataset versions.
 
 Examples
 --------
