@@ -648,3 +648,35 @@ def test_validate_view_is_on_by_default() -> None:
         primary_key_fields=["employee_id"],
     )
     assert settings.validate_view is True
+
+
+def test_validation_error_keeps_status_and_details_and_clears_output() -> None:
+    """A fetch 422 keeps its status code and details, and the old output is not left behind."""
+    dataset = _dataset(validate_view=True)
+    post = dataset.linked_service.connection.post
+    post.side_effect = [
+        _columns("employee_id"),
+        _response(_page([[1]], truncated=False)),
+        ConnectionError(message="column x not found", status_code=422, details={"field": "sql"}),
+    ]
+    dataset.read()
+    assert dataset.output["n"].tolist() == [1]
+
+    with pytest.raises(ReadError, match="column x not found") as caught:
+        dataset.read()
+
+    assert caught.value.status_code == 422
+    assert caught.value.details == {"field": "sql"}
+    assert dataset.output.empty
+
+
+def test_checkpoint_with_offset_zero_still_validates() -> None:
+    """Only an offset above zero skips validation."""
+    dataset = _dataset(validate_view=True)
+    dataset.checkpoint = {"pagination": {"offset": 0}}
+    post = dataset.linked_service.connection.post
+    post.side_effect = [_columns("employee_id"), _response(_page([[1]], truncated=False))]
+
+    dataset.read()
+
+    assert post.call_args_list[0].kwargs["url"].endswith("/query/validate/")

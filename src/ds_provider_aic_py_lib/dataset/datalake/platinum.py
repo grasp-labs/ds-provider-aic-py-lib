@@ -93,8 +93,8 @@ class AICPlatinumDatasetSettings(DatasetSettings):
     validate_view: bool = True
     """Before the first page, ask fetch to bind the view (``POST /query/validate/``).
 
-    Fetch reads no data for this. It reports an unknown dataset or column
-    before any page is read, and the result columns let ``read()`` check
+    Fetch reads no rows for this, only file metadata. It reports an unknown
+    dataset or column before any page is read, and the result columns let ``read()`` check
     ``primary_key_fields``. A resumed read skips it.
     """
 
@@ -151,6 +151,7 @@ class AICPlatinumDataset(
         Raises:
             ReadError: The view, the read, or a page fetch breaks the contract.
         """
+        self.output = concat([])
         if self.settings.read is None or not self.settings.read.sql.strip():
             raise ReadError(message="SQL is required.")
 
