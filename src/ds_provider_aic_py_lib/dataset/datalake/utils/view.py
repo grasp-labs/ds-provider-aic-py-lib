@@ -8,8 +8,10 @@ The SQL is tokenized, not pattern-matched, so strings, comments and quoted
 identifiers are never mistaken for table references. Every table reference
 in the view must be a declared source alias, a declared gold dataset, a CTE
 the view defines, or a subquery. Every table reference in the read must be
-``platinum`` or a subquery. This is a client-side contract check. It is not
-access control: fetch runs the statement with the caller's own grants.
+``platinum`` or a subquery. Table functions, ``INTO`` and row-locking
+clauses are rejected. Scalar functions are not restricted. This is a
+client-side contract check on table references. It is not access control:
+fetch runs the statement with the caller's own grants.
 """
 
 import re
@@ -24,7 +26,8 @@ _RESERVED = frozenset({"platinum", "gold", "silver", "bronze"})
 _TOKEN = re.compile(
     r"""
     (?P<comment>--[^\n]*|/\*.*?\*/)
-    |(?P<str>'(?:''|[^'])*')
+    |(?P<str>[eE]'(?:\\.|''|[^'\\])*'|'(?:''|[^'])*')
+    |(?P<dollar>\$\$.*?\$\$|\$(?P<dtag>[A-Za-z_][A-Za-z0-9_]*)\$.*?\$(?P=dtag)\$)
     |(?P<qid>"(?:""|[^"])*")
     |(?P<word>[A-Za-z_][A-Za-z0-9_$]*)
     |(?P<ws>\s+)
@@ -45,8 +48,6 @@ _CLAUSE_WORDS = frozenset(
         "union",
         "intersect",
         "except",
-        "on",
-        "using",
         "window",
         "qualify",
         "returning",
@@ -54,6 +55,9 @@ _CLAUSE_WORDS = frozenset(
 )
 _FROM_IN_FUNCTION = frozenset({"extract", "substring", "trim", "overlay", "position"})
 _NOT_A_CLAUSE = "distinct"
+_KINDS = ("comment", "str", "dollar", "qid", "word", "ws", "other")
+_SET_WORDS = frozenset({"union", "intersect", "except", "all", "distinct"})
+_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 
 
 @dataclass
@@ -104,8 +108,8 @@ def compile_platinum_query(view_sql: str, read_sql: str, sources: Sequence[tuple
 
     validated = _validated_sources(sources)
     bound = _bind_view(view, validated)
-    _guard_read(read)
-    return f"WITH platinum AS (\n{bound}\n)\n{read}"
+    checked = _guard_read(read)
+    return f"WITH platinum AS (\n{bound}\n)\n{checked}"
 
 
 def _validated_sources(sources: Sequence[tuple[str, str]]) -> list[tuple[str, str]]:
@@ -123,33 +127,51 @@ def _validated_sources(sources: Sequence[tuple[str, str]]) -> list[tuple[str, st
             raise ReadError(message=f"Source alias '{alias}' is declared more than once.")
         if not str(dataset_id).strip():
             raise ReadError(message=f"Source '{alias}' needs a gold dataset id.")
+        if not _ID.fullmatch(str(dataset_id)):
+            raise ReadError(message=f"Source '{alias}' has a gold dataset id with characters that are not allowed.")
         seen.add(key)
         validated.append((name, str(dataset_id)))
     return validated
 
 
-def _tokenize(sql: str) -> list[_Tok]:
-    """Split ``sql`` into tokens. Whitespace and comments are dropped."""
+def _tokenize(sql: str) -> tuple[str, list[_Tok]]:
+    """Split ``sql`` into tokens. Whitespace and comments are dropped.
+
+    One trailing ``;`` is allowed. It is cut from the returned SQL together
+    with anything after it, such as a closing comment.
+    """
     tokens: list[_Tok] = []
     for match in _TOKEN.finditer(sql):
-        kind = match.lastgroup or "other"
+        kind = next(name for name in _KINDS if match.group(name) is not None)
         text = match.group()
         if kind == "other" and text in {"'", '"'}:
             raise ReadError(message="The SQL has an unterminated quote.")
         if kind == "other" and text == "/" and sql.startswith("/*", match.start()):
             raise ReadError(message="The SQL has an unterminated comment.")
+        if kind == "comment" and text.startswith("/*") and "/*" in text[2:]:
+            raise ReadError(message="Nested block comments are not supported.")
         if kind in {"ws", "comment"}:
             continue
         tokens.append(_Tok(kind, text, match.start(), match.end()))
+    if tokens and tokens[-1].is_punct(";"):
+        sql = sql[: tokens[-1].start].rstrip()
+        tokens.pop()
     _check_shape(tokens)
-    return tokens
+    return sql, tokens
+
+
+_FORBIDDEN = "A platinum statement cannot write or lock rows."
 
 
 def _check_shape(tokens: Sequence[_Tok]) -> None:
     depth = 0
-    for token in tokens:
+    for index, token in enumerate(tokens):
         if token.is_punct(";"):
             raise ReadError(message="Only one SQL statement is allowed.")
+        if token.is_word("into"):
+            raise ReadError(message=_FORBIDDEN)
+        if token.is_word("for") and index + 1 < len(tokens) and tokens[index + 1].is_word("update", "share", "no", "key"):
+            raise ReadError(message=_FORBIDDEN)
         if token.is_punct("("):
             depth += 1
         elif token.is_punct(")"):
@@ -187,6 +209,9 @@ def _table_positions(tokens: Sequence[_Tok]) -> list[int]:
                 in_from[-1] = True
                 if index + 1 < len(tokens):
                     positions.append(index + 1)
+            elif lowered == "table" and (previous is None or previous.is_punct("(") or previous.is_word(*_SET_WORDS)):
+                if index + 1 < len(tokens):
+                    positions.append(index + 1)
             elif lowered in _CLAUSE_WORDS:
                 in_from[-1] = False
         elif token.is_punct(",") and in_from[-1] and index + 1 < len(tokens):
@@ -198,13 +223,20 @@ def _reference(tokens: Sequence[_Tok], index: int) -> tuple[str | None, str | No
     """Read the table reference at ``index``.
 
     Returns ``(schema, name, last_index)``. ``schema`` is set for ``a.b``.
-    ``name`` is ``None`` for a subquery or anything that is not a plain name.
+    ``name`` is ``None`` for a subquery. It is ``""`` for anything that is
+    not a plain name and not a subquery, which callers reject.
     """
     token = tokens[index]
     if token.is_word("lateral") and index + 1 < len(tokens) and tokens[index + 1].is_punct("("):
-        return None, None, index
+        index += 1
+        token = tokens[index]
     if token.is_punct("("):
-        return None, None, index
+        probe = index
+        while probe < len(tokens) and tokens[probe].is_punct("("):
+            probe += 1
+        if probe < len(tokens) and tokens[probe].is_word("select", "with", "values"):
+            return None, None, index
+        return None, "", index
     first = token.name
     if first is None:
         return None, "", index
@@ -214,20 +246,29 @@ def _reference(tokens: Sequence[_Tok], index: int) -> tuple[str | None, str | No
     if nxt is not None and nxt.is_punct(".") and index + 2 < len(tokens):
         second = tokens[index + 2]
         if second.name is not None:
-            return first, second.name, index + 2
+            schema = first if token.kind == "qid" else first.lower()
+            return schema, second.name, index + 2
     return None, first, index
 
 
 def _cte_names(tokens: Sequence[_Tok]) -> set[str]:
     names: set[str] = set()
-    for index in range(1, len(tokens) - 2):
+    for index in range(1, len(tokens)):
         name = tokens[index].name
-        if name is None or not tokens[index + 1].is_word("as"):
+        before = tokens[index - 1]
+        if name is None or not (before.is_word("with", "recursive") or before.is_punct(",")):
             continue
-        after = tokens[index + 2]
-        if after.is_punct("(") or after.is_word("materialized", "not"):
-            before = tokens[index - 1]
-            if before.is_word("with", "recursive") or before.is_punct(","):
+        nxt = index + 1
+        if nxt < len(tokens) and tokens[nxt].is_punct("("):
+            depth = 0
+            while nxt < len(tokens):
+                depth += tokens[nxt].is_punct("(") - tokens[nxt].is_punct(")")
+                nxt += 1
+                if depth == 0:
+                    break
+        if nxt + 1 < len(tokens) and tokens[nxt].is_word("as"):
+            after = tokens[nxt + 1]
+            if after.is_punct("(") or after.is_word("materialized", "not"):
                 names.add(name.lower())
     return names
 
@@ -236,11 +277,11 @@ _NOT_SOURCE = "This view cannot read a dataset that is not one of its sources."
 
 
 def _bind_view(sql: str, sources: Sequence[tuple[str, str]]) -> str:
-    tokens = _tokenize(sql)
+    sql, tokens = _tokenize(sql)
     if not tokens or not (tokens[0].is_word("select", "with", "values") or tokens[0].is_punct("(")):
         raise ReadError(message="The view SQL must be one SELECT.")
     aliases = {alias.lower(): dataset_id for alias, dataset_id in sources}
-    allowed_ids = {dataset_id.lower() for _alias, dataset_id in sources}
+    allowed_ids = {dataset_id for _alias, dataset_id in sources}
     ctes = _cte_names(tokens)
 
     edits: dict[int, str] = {}
@@ -256,7 +297,7 @@ def _bind_view(sql: str, sources: Sequence[tuple[str, str]]) -> str:
                 raise ReadError(message="Name each gold dataset by its source alias.")
             elif key not in ctes:
                 raise ReadError(message=_NOT_SOURCE)
-        elif schema.lower() != "gold" or (name or "").lower() not in allowed_ids:
+        elif schema != "gold" or (name or "") not in allowed_ids:
             raise ReadError(message=_NOT_SOURCE)
 
     # A qualifier such as ``employees.id`` names the source by its alias.
@@ -289,8 +330,9 @@ def _apply(sql: str, tokens: Sequence[_Tok], edits: dict[int, str]) -> str:
     return "".join(out)
 
 
-def _guard_read(sql: str) -> None:
-    tokens = _tokenize(sql)
+def _guard_read(sql: str) -> str:
+    """Check the read and return it without a trailing ``;``."""
+    sql, tokens = _tokenize(sql)
     if tokens and tokens[0].is_word("with"):
         raise ReadError(message="A platinum read is one SELECT from platinum.")
     if not tokens or not (tokens[0].is_word("select", "values") or tokens[0].is_punct("(")):
@@ -307,3 +349,4 @@ def _guard_read(sql: str) -> None:
         raise ReadError(message="Name gold datasets in the view, not in the read.")
     if not reads_platinum:
         raise ReadError(message="A platinum read must select from platinum.")
+    return sql

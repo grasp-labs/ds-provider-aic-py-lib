@@ -74,9 +74,10 @@ from a gold dataset.
 A platinum dataset stores no data. Every ``read()`` is a live query against
 fetch, run with the caller's own grants. The source checks in this library
 catch a malformed definition early. They are not access control, which
-belongs to fetch. A view reads only its declared gold datasets and the CTEs
-it defines. It cannot read another platinum view. Table functions such as
-``read_csv`` are rejected. The paging limit above applies here too: a read
+belongs to fetch. The table references in a view are limited to its declared
+gold datasets and the CTEs it defines, so it cannot read another platinum
+view. Table functions such as ``read_csv``, ``INTO``, and row-locking
+clauses are rejected. Scalar functions are not restricted. The paging limit above applies here too: a read
 that spans several pages can mix dataset versions.
 
 Examples

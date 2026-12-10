@@ -429,3 +429,87 @@ def test_read_rejects_a_corrupt_checkpoint_offset(offset: object) -> None:
     dataset.checkpoint = {"pagination": {"offset": offset}}
     with pytest.raises(ReadError, match="offset"):
         dataset.read()
+
+
+SRC = [("emp", "id1"), ("dept", "id2")]
+
+
+@pytest.mark.parametrize(
+    "view",
+    [
+        "select * from emp join dept on true, pg_user",
+        "select * from emp e join dept d using (id), pg_user",
+        "select * from emp join dept on true, only pg_user",
+        "select * from (pg_user)",
+        "select * from emp, (pg_user)",
+        "select * from emp where exists (table pg_user)",
+        "select * from emp union table pg_user",
+        "(table pg_user)",
+        'select * from gold."ID1"',
+        'select * from "GOLD"."id1"',
+        "select * into x from emp",
+        "select * from emp for update",
+        "select * from emp for no key update",
+    ],
+)
+def test_view_rejects_reviewer_bypasses(view: str) -> None:
+    """Join conditions, parenthesized names, TABLE, id case, INTO and locks."""
+    with pytest.raises(ReadError):
+        compile_platinum_query(view, "select * from platinum", SRC)
+
+
+@pytest.mark.parametrize(
+    "read",
+    [
+        "select * from platinum p join platinum q on true, pg_user",
+        "select * from (pg_user) x, platinum",
+        "select * from platinum join (pg_user) on true",
+        "select * from platinum where exists (table pg_user)",
+        "select * from platinum union table pg_user",
+        "select * from platinum into x",
+        "select * from platinum for update",
+    ],
+)
+def test_read_rejects_reviewer_bypasses(read: str) -> None:
+    """The same bypasses are closed in the caller's SELECT."""
+    with pytest.raises(ReadError):
+        compile_platinum_query("select * from emp", read, SRC)
+
+
+@pytest.mark.parametrize(
+    ("view", "read"),
+    [
+        ("select $$ from x $$ from emp", "select * from platinum"),
+        ("select $tag$ ; $tag$ as s from emp", "select * from platinum"),
+        ("select * from emp where a = E'\\''", "select * from platinum"),
+        ("select E'a\\'b' as s from emp", "select * from platinum"),
+        ("with c(a, b) as (select 1, 2) select * from c, emp", "select * from platinum"),
+        ("select 1 from emp; -- done", "select * from platinum; -- done"),
+        ("select * from (select 1) x, emp e", "select 1 from platinum"),
+        ("select * from emp join dept on true, emp e2", "select * from platinum a join platinum b on true, platinum c"),
+    ],
+)
+def test_compile_accepts_valid_sql_the_reviewer_tried(view: str, read: str) -> None:
+    """Dollar quotes, E-strings, CTE column lists, trailing comments, ON-then-comma."""
+    sql = compile_platinum_query(view, read, SRC)
+    assert sql.startswith("WITH platinum AS (")
+
+
+def test_trailing_semicolon_comment_is_cut_from_the_statement() -> None:
+    """Nothing after the closing semicolon reaches fetch."""
+    sql = compile_platinum_query("select 1 from emp; -- done", "select * from platinum; -- bye", SRC)
+    assert "done" not in sql
+    assert "bye" not in sql
+    assert not sql.rstrip().endswith(";")
+
+
+def test_nested_block_comments_are_rejected() -> None:
+    """Engines disagree about nesting, so a nested comment could hide a table."""
+    with pytest.raises(ReadError, match="Nested block comments"):
+        compile_platinum_query("select 1 from emp /* a /* b */ c */", "select * from platinum", SRC)
+
+
+def test_source_dataset_id_cannot_break_out_of_the_quoted_name() -> None:
+    """The gold id is written inside double quotes, so a quote in it is rejected."""
+    with pytest.raises(ReadError, match="not allowed"):
+        compile_platinum_query("select 1 from emp", "select * from platinum", [("emp", 'a"b')])
