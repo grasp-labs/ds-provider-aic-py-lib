@@ -330,7 +330,7 @@ OTHER = "99999999-9999-4999-8999-999999999999"
             "unterminated comment",
         ),
         ("SELECT 'open FROM employees", "SELECT * FROM platinum", "unterminated quote"),
-        ("DELETE FROM employees", "SELECT * FROM platinum", "must be one SELECT"),
+        ("DELETE FROM employees", "SELECT * FROM platinum", "cannot write or lock"),
         (
             "SELECT * FROM employees",
             "SELECT 1 -- FROM platinum",
@@ -351,7 +351,7 @@ OTHER = "99999999-9999-4999-8999-999999999999"
             "SELECT * FROM platinum p JOIN public.users u ON true",
             "not in the read",
         ),
-        ("SELECT * FROM employees", "DELETE FROM platinum", "one SELECT"),
+        ("SELECT * FROM employees", "DELETE FROM platinum", "cannot write or lock"),
     ],
 )
 def test_compile_closes_the_bypasses(view: str, read: str, match: str) -> None:
@@ -513,3 +513,46 @@ def test_source_dataset_id_cannot_break_out_of_the_quoted_name() -> None:
     """The gold id is written inside double quotes, so a quote in it is rejected."""
     with pytest.raises(ReadError, match="not allowed"):
         compile_platinum_query("select 1 from emp", "select * from platinum", [("emp", 'a"b')])
+
+
+@pytest.mark.parametrize(
+    "view",
+    [
+        "with u as (update pg_user set a = 1 returning 1) select * from emp",
+        "with d as (delete from emp using pg_user returning *) select * from d",
+        "with i as (insert into emp select 1 returning *) select * from i",
+        "select distinct from pg_user",
+        "select * from (with pg_user as (select 1) select 1) q, pg_user",
+        "select * from (select 1 from emp window a as (), pg_user as ()) q, pg_user",
+        "with a as (select 1) select * from a, (select 1) q, pg_user",
+    ],
+)
+def test_view_rejects_round_two_bypasses(view: str) -> None:
+    """Data-modifying CTEs, SELECT DISTINCT FROM, and CTE names leaking out of their scope."""
+    with pytest.raises(ReadError):
+        compile_platinum_query(view, "select * from platinum", SRC)
+
+
+def test_unquoted_gold_id_folds_case_like_the_engine() -> None:
+    """An unquoted name folds to lower case, so it cannot match a mixed-case id."""
+    with pytest.raises(ReadError, match="not one of its sources"):
+        compile_platinum_query("select * from gold.MyId", "select * from platinum", [("emp", "MyId")])
+    sql = compile_platinum_query('select * from gold."MyId"', "select * from platinum", [("emp", "MyId")])
+    assert 'gold."MyId"' in sql
+
+
+@pytest.mark.parametrize(
+    "view",
+    [
+        "select * from emp where a is distinct from b",
+        "select * from emp where a is not distinct from b",
+        "select distinct on (a) a from emp",
+        "select substring(a from 1 for no) from emp",
+        "with a as (select 1), b as (select * from a) select * from b, emp",
+        "select * from (with x as (select 1) select * from x) q, emp",
+        "with recursive r(n) as (select 1 union all select n + 1 from r where n < 3) select * from r",
+    ],
+)
+def test_view_still_accepts_ordinary_sql(view: str) -> None:
+    """The scoped CTE and DISTINCT rules do not reject normal views."""
+    compile_platinum_query(view, "select * from platinum", SRC)

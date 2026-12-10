@@ -161,6 +161,15 @@ def _tokenize(sql: str) -> tuple[str, list[_Tok]]:
 
 
 _FORBIDDEN = "A platinum statement cannot write or lock rows."
+_WRITE_WORDS = ("insert", "update", "delete", "merge", "truncate")
+
+
+def _locks(tokens: Sequence[_Tok], index: int) -> bool:
+    """Whether ``FOR UPDATE | NO KEY UPDATE | SHARE | KEY SHARE`` starts at ``index``."""
+    if not tokens[index].is_word("for"):
+        return False
+    rest = [token.text.lower() if token.kind == "word" else "" for token in tokens[index + 1 : index + 4]]
+    return rest[:1] in (["update"], ["share"]) or rest[:2] in (["key", "share"],) or rest[:3] == ["no", "key", "update"]
 
 
 def _check_shape(tokens: Sequence[_Tok]) -> None:
@@ -168,9 +177,7 @@ def _check_shape(tokens: Sequence[_Tok]) -> None:
     for index, token in enumerate(tokens):
         if token.is_punct(";"):
             raise ReadError(message="Only one SQL statement is allowed.")
-        if token.is_word("into"):
-            raise ReadError(message=_FORBIDDEN)
-        if token.is_word("for") and index + 1 < len(tokens) and tokens[index + 1].is_word("update", "share", "no", "key"):
+        if token.is_word("into", *_WRITE_WORDS) or _locks(tokens, index):
             raise ReadError(message=_FORBIDDEN)
         if token.is_punct("("):
             depth += 1
@@ -180,6 +187,14 @@ def _check_shape(tokens: Sequence[_Tok]) -> None:
                 raise ReadError(message="The SQL has unbalanced parentheses.")
     if depth != 0:
         raise ReadError(message="The SQL has unbalanced parentheses.")
+
+
+def _is_distinct_from(tokens: Sequence[_Tok], index: int) -> bool:
+    """Whether the ``FROM`` at ``index`` ends ``IS [NOT] DISTINCT FROM``."""
+    if index == 0 or not tokens[index - 1].is_word(_NOT_A_CLAUSE):
+        return False
+    before = tokens[index - 2] if index >= 2 else None
+    return before is not None and before.is_word("is", "not")
 
 
 def _table_positions(tokens: Sequence[_Tok]) -> list[int]:
@@ -203,9 +218,7 @@ def _table_positions(tokens: Sequence[_Tok]) -> list[int]:
             continue
         if token.kind == "word":
             lowered = token.text.lower()
-            if lowered == "join" or (
-                lowered == "from" and not in_function[-1] and not (previous is not None and previous.is_word(_NOT_A_CLAUSE))
-            ):
+            if lowered == "join" or (lowered == "from" and not in_function[-1] and not _is_distinct_from(tokens, index)):
                 in_from[-1] = True
                 if index + 1 < len(tokens):
                     positions.append(index + 1)
@@ -247,30 +260,75 @@ def _reference(tokens: Sequence[_Tok], index: int) -> tuple[str | None, str | No
         second = tokens[index + 2]
         if second.name is not None:
             schema = first if token.kind == "qid" else first.lower()
-            return schema, second.name, index + 2
+            member = second.name if second.kind == "qid" else second.name.lower()
+            return schema, member, index + 2
     return None, first, index
 
 
-def _cte_names(tokens: Sequence[_Tok]) -> set[str]:
-    names: set[str] = set()
-    for index in range(1, len(tokens)):
-        name = tokens[index].name
-        before = tokens[index - 1]
-        if name is None or not (before.is_word("with", "recursive") or before.is_punct(",")):
+def _matching_parens(tokens: Sequence[_Tok]) -> dict[int, int]:
+    """Map the index of each ``(`` to the index of its ``)``."""
+    pairs: dict[int, int] = {}
+    stack: list[int] = []
+    for index, token in enumerate(tokens):
+        if token.is_punct("("):
+            stack.append(index)
+        elif token.is_punct(")") and stack:
+            pairs[stack.pop()] = index
+    return pairs
+
+
+def _cte_scopes(tokens: Sequence[_Tok]) -> list[tuple[str, int, int]]:
+    """``(name, first index, last index)`` for each CTE a ``WITH`` list defines.
+
+    A CTE is visible inside the parentheses that contain its ``WITH``, or in
+    the whole statement when the ``WITH`` is at the top level.
+    """
+    pairs = _matching_parens(tokens)
+    enclosing: dict[int, tuple[int, int]] = {}
+    stack: list[int] = []
+    for index, token in enumerate(tokens):
+        enclosing[index] = (stack[-1], pairs[stack[-1]]) if stack else (0, len(tokens))
+        if token.is_punct("("):
+            stack.append(index)
+        elif token.is_punct(")") and stack:
+            stack.pop()
+
+    scopes: list[tuple[str, int, int]] = []
+    for start, token in enumerate(tokens):
+        if token.is_word("with"):
+            first, last = enclosing[start]
+            scopes.extend((name, first, last) for name in _with_list(tokens, pairs, start))
+    return scopes
+
+
+def _with_list(tokens: Sequence[_Tok], pairs: dict[int, int], start: int) -> list[str]:
+    """CTE names defined by the ``WITH`` at ``start``. Empty when it is not a CTE list."""
+    end = len(tokens)
+    cursor = start + 1
+    if cursor < end and tokens[cursor].is_word("recursive"):
+        cursor += 1
+    found: list[str] = []
+    while cursor < end:
+        name = tokens[cursor].name
+        cursor += 1
+        if name is None:
+            break
+        if cursor < end and tokens[cursor].is_punct("("):
+            cursor = pairs.get(cursor, end) + 1
+        if cursor >= end or not tokens[cursor].is_word("as"):
+            break
+        cursor += 1
+        while cursor < end and tokens[cursor].is_word("not", "materialized"):
+            cursor += 1
+        if cursor >= end or not tokens[cursor].is_punct("("):
+            break
+        found.append(name.lower())
+        cursor = pairs.get(cursor, end) + 1
+        if cursor < end and tokens[cursor].is_punct(","):
+            cursor += 1
             continue
-        nxt = index + 1
-        if nxt < len(tokens) and tokens[nxt].is_punct("("):
-            depth = 0
-            while nxt < len(tokens):
-                depth += tokens[nxt].is_punct("(") - tokens[nxt].is_punct(")")
-                nxt += 1
-                if depth == 0:
-                    break
-        if nxt + 1 < len(tokens) and tokens[nxt].is_word("as"):
-            after = tokens[nxt + 1]
-            if after.is_punct("(") or after.is_word("materialized", "not"):
-                names.add(name.lower())
-    return names
+        break
+    return found
 
 
 _NOT_SOURCE = "This view cannot read a dataset that is not one of its sources."
@@ -282,7 +340,7 @@ def _bind_view(sql: str, sources: Sequence[tuple[str, str]]) -> str:
         raise ReadError(message="The view SQL must be one SELECT.")
     aliases = {alias.lower(): dataset_id for alias, dataset_id in sources}
     allowed_ids = {dataset_id for _alias, dataset_id in sources}
-    ctes = _cte_names(tokens)
+    ctes = _cte_scopes(tokens)
 
     edits: dict[int, str] = {}
     for index in _table_positions(tokens):
@@ -295,7 +353,7 @@ def _bind_view(sql: str, sources: Sequence[tuple[str, str]]) -> str:
                 edits[index] = _gold(aliases[key])
             elif key == "gold":
                 raise ReadError(message="Name each gold dataset by its source alias.")
-            elif key not in ctes:
+            elif not any(name == key and first <= index <= last for name, first, last in ctes):
                 raise ReadError(message=_NOT_SOURCE)
         elif schema != "gold" or (name or "") not in allowed_ids:
             raise ReadError(message=_NOT_SOURCE)
