@@ -13,7 +13,9 @@ fetch, run with the caller's own grants. The source checks in this module
 catch a malformed or mis-scoped definition early. They are not access
 control, which belongs to fetch. The table references in a view are
 limited to its declared gold datasets and CTEs it defines, so it cannot
-read another platinum view. Functions are not restricted.
+read another platinum view. Fetch also parses every statement itself: it
+allows only listed functions and rejects table functions, so this module
+does not repeat that.
 """
 
 from dataclasses import dataclass, field

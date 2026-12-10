@@ -9,9 +9,10 @@ identifiers are never mistaken for table references. Every table reference
 in the view must be a declared source alias, a declared gold dataset, a CTE
 the view defines, or a subquery. Every table reference in the read must be
 ``platinum`` or a subquery. Table functions, ``INTO`` and row-locking
-clauses are rejected. Scalar functions are not restricted. This is a
-client-side contract check on table references. It is not access control:
-fetch runs the statement with the caller's own grants.
+clauses are rejected. Functions are not checked here: fetch parses every
+statement itself and allows only listed functions. This is a client-side
+contract check on table references. It is not access control: fetch runs
+the statement with the caller's own grants.
 """
 
 import re

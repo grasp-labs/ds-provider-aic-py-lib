@@ -77,8 +77,10 @@ catch a malformed definition early. They are not access control, which
 belongs to fetch. The table references in a view are limited to its declared
 gold datasets and the CTEs it defines, so it cannot read another platinum
 view. Table functions such as ``read_csv``, ``INTO``, and row-locking
-clauses are rejected. Scalar functions are not restricted. The paging limit above applies here too: a read
-that spans several pages can mix dataset versions.
+clauses are rejected here. Fetch parses every statement itself and allows
+only listed functions, so this library does not check functions. The paging
+limit above applies here too: a read that spans several pages can mix
+dataset versions.
 
 Examples
 --------
