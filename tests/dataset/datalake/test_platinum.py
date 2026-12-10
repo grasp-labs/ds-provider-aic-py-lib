@@ -280,3 +280,152 @@ def test_close_and_type() -> None:
     assert dataset.serializer is None
     dataset.close()
     dataset.linked_service._http.close.assert_called_once()
+
+
+OTHER = "99999999-9999-4999-8999-999999999999"
+
+
+@pytest.mark.parametrize(
+    ("view", "read", "match"),
+    [
+        (
+            f'SELECT * FROM "gold"."{OTHER}"',
+            "SELECT * FROM platinum",
+            "not one of its sources",
+        ),
+        (
+            f'SELECT * FROM GOLD . "{OTHER}"',
+            "SELECT * FROM platinum",
+            "not one of its sources",
+        ),
+        (
+            "SELECT * FROM public.users",
+            "SELECT * FROM platinum",
+            "not one of its sources",
+        ),
+        ("SELECT * FROM somewhere", "SELECT * FROM platinum", "not one of its sources"),
+        (
+            "SELECT * FROM read_csv('/etc/passwd')",
+            "SELECT * FROM platinum",
+            "not one of its sources",
+        ),
+        (
+            "SELECT * FROM employees e, somewhere s",
+            "SELECT * FROM platinum",
+            "not one of its sources",
+        ),
+        (
+            "SELECT * FROM employees) , x AS (SELECT 1",
+            "SELECT * FROM platinum",
+            "unbalanced",
+        ),
+        (
+            "SELECT 1 FROM employees; SELECT 2",
+            "SELECT * FROM platinum",
+            "one SQL statement",
+        ),
+        (
+            "SELECT 1 FROM employees /* open",
+            "SELECT * FROM platinum",
+            "unterminated comment",
+        ),
+        ("SELECT 'open FROM employees", "SELECT * FROM platinum", "unterminated quote"),
+        ("DELETE FROM employees", "SELECT * FROM platinum", "must be one SELECT"),
+        (
+            "SELECT * FROM employees",
+            "SELECT 1 -- FROM platinum",
+            "must select from platinum",
+        ),
+        (
+            "SELECT * FROM employees",
+            f'SELECT * FROM platinum, "gold"."{OTHER}"',
+            "not in the read",
+        ),
+        (
+            "SELECT * FROM employees",
+            "SELECT * FROM platinum,employees",
+            "not in the read",
+        ),
+        (
+            "SELECT * FROM employees",
+            "SELECT * FROM platinum p JOIN public.users u ON true",
+            "not in the read",
+        ),
+        ("SELECT * FROM employees", "DELETE FROM platinum", "one SELECT"),
+    ],
+)
+def test_compile_closes_the_bypasses(view: str, read: str, match: str) -> None:
+    """Quoted schemas, other schemas, table functions, and split statements are rejected."""
+    with pytest.raises(ReadError, match=match):
+        compile_platinum_query(view, read, [("employees", str(EMPLOYEES))])
+
+
+def test_compile_binds_comma_joins_without_spaces() -> None:
+    """Every table in a FROM list is bound, whatever the spacing."""
+    sql = compile_platinum_query(
+        "SELECT * FROM employees e,transactions t , (SELECT 1) x ,employees f",
+        "SELECT * FROM platinum",
+        _pair(),
+    )
+    assert sql.count("gold.") == 3
+    assert f'gold."{TRANSACTIONS}" t' in sql
+
+
+def test_compile_ignores_comments_and_quoted_text() -> None:
+    """An alias in a comment, a string, or a quoted column is not a table reference."""
+    sql = compile_platinum_query(
+        "SELECT \"employees\" AS e, 'FROM employees' AS s -- don't FROM employees\nFROM employees /* JOIN employees */",
+        "SELECT * FROM platinum -- FROM gold",
+        [("employees", str(EMPLOYEES))],
+    )
+    assert sql.count(f'gold."{EMPLOYEES}"') == 1
+    assert "-- don't FROM employees" in sql
+    assert "'FROM employees'" in sql
+
+
+def test_compile_keeps_a_column_named_like_a_source() -> None:
+    """A column after SELECT's comma is not a table position."""
+    sql = compile_platinum_query(
+        "SELECT a, employees FROM employees",
+        "SELECT * FROM platinum",
+        [("employees", str(EMPLOYEES))],
+    )
+    assert sql.startswith("WITH platinum AS (\nSELECT a, employees FROM gold.")
+
+
+def test_compile_allows_view_ctes_and_function_from() -> None:
+    """A CTE the view defines is readable. EXTRACT(... FROM ...) is not a table."""
+    sql = compile_platinum_query(
+        "WITH recent AS (SELECT e.id, EXTRACT(year FROM e.created) AS y FROM employees e) "
+        "SELECT * FROM recent WHERE y IS DISTINCT FROM 2020",
+        "SELECT * FROM platinum",
+        [("employees", str(EMPLOYEES))],
+    )
+    assert f'FROM gold."{EMPLOYEES}" e' in sql
+    assert "FROM recent" in sql
+
+
+def test_read_warns_when_only_the_view_has_order_by(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """An ORDER BY inside the view does not order the caller's SELECT."""
+    dataset = _dataset(
+        view=PlatinumViewSettings(sql="SELECT * FROM employees ORDER BY employee_id"),
+        read=PlatinumReadSettings(sql="SELECT n FROM platinum"),
+    )
+    dataset.linked_service.connection.post.side_effect = [
+        _response(_page([[1]], truncated=True)),
+        _response(_page([[2]], truncated=False)),
+    ]
+    with caplog.at_level(logging.WARNING):
+        dataset.read()
+    assert caplog.text.count("without ORDER BY") == 1
+
+
+@pytest.mark.parametrize("offset", ["abc", -3])
+def test_read_rejects_a_corrupt_checkpoint_offset(offset: object) -> None:
+    """A bad saved offset is a ReadError, not a ValueError."""
+    dataset = _dataset()
+    dataset.checkpoint = {"pagination": {"offset": offset}}
+    with pytest.raises(ReadError, match="offset"):
+        dataset.read()

@@ -3,20 +3,82 @@
 **Region:** ``ds_provider_aic_py_lib/dataset/datalake/utils/view``
 
 Compile a platinum view and the caller's SELECT into one fetch statement.
+
+The SQL is tokenized, not pattern-matched, so strings, comments and quoted
+identifiers are never mistaken for table references. Every table reference
+in the view must be a declared source alias, a declared gold dataset, a CTE
+the view defines, or a subquery. Every table reference in the read must be
+``platinum`` or a subquery. This is a client-side contract check. It is not
+access control: fetch runs the statement with the caller's own grants.
 """
 
 import re
 from collections.abc import Sequence
+from dataclasses import dataclass
 
 from ds_resource_plugin_py_lib.common.resource.dataset.errors import ReadError
 
 _IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _RESERVED = frozenset({"platinum", "gold", "silver", "bronze"})
-_WITH = re.compile(r"(?is)\s*with\b")
-_QUOTED = re.compile(
-    r"""(?P<literal>'(?:''|[^'])*')|(?P<schema>gold|silver|bronze)\s*\.\s*"(?P<name>(?:[^"]|"")*)\"""",
-    re.IGNORECASE,
+
+_TOKEN = re.compile(
+    r"""
+    (?P<comment>--[^\n]*|/\*.*?\*/)
+    |(?P<str>'(?:''|[^'])*')
+    |(?P<qid>"(?:""|[^"])*")
+    |(?P<word>[A-Za-z_][A-Za-z0-9_$]*)
+    |(?P<ws>\s+)
+    |(?P<other>.)
+    """,
+    re.VERBOSE | re.DOTALL,
 )
+
+_CLAUSE_WORDS = frozenset(
+    {
+        "select",
+        "where",
+        "group",
+        "having",
+        "order",
+        "limit",
+        "offset",
+        "union",
+        "intersect",
+        "except",
+        "on",
+        "using",
+        "window",
+        "qualify",
+        "returning",
+    }
+)
+_FROM_IN_FUNCTION = frozenset({"extract", "substring", "trim", "overlay", "position"})
+_NOT_A_CLAUSE = "distinct"
+
+
+@dataclass
+class _Tok:
+    kind: str
+    text: str
+    start: int
+    end: int
+
+    @property
+    def name(self) -> str | None:
+        """Identifier text for a word or a double-quoted identifier."""
+        if self.kind == "word":
+            return self.text
+        if self.kind == "qid":
+            return self.text[1:-1].replace('""', '"')
+        return None
+
+    def is_word(self, *values: str) -> bool:
+        """Whether this is an unquoted keyword equal to one of ``values``."""
+        return self.kind == "word" and self.text.lower() in values
+
+    def is_punct(self, value: str) -> bool:
+        """Whether this is the single punctuation character ``value``."""
+        return self.kind == "other" and self.text == value
 
 
 def compile_platinum_query(view_sql: str, read_sql: str, sources: Sequence[tuple[str, str]]) -> str:
@@ -33,16 +95,16 @@ def compile_platinum_query(view_sql: str, read_sql: str, sources: Sequence[tuple
     Raises:
         ReadError: The view, the read, or a source reference breaks the contract.
     """
-    view = view_sql.strip().rstrip(";")
-    read = read_sql.strip().rstrip(";")
+    view = view_sql.strip().rstrip(";").strip()
+    read = read_sql.strip().rstrip(";").strip()
     if not view:
         raise ReadError(message="The view SQL is required.")
     if not read:
         raise ReadError(message="SQL is required.")
 
     validated = _validated_sources(sources)
-    bound = _bind_sources(view, validated)
-    _guard_read(read, [alias for alias, _dataset_id in validated])
+    bound = _bind_view(view, validated)
+    _guard_read(read)
     return f"WITH platinum AS (\n{bound}\n)\n{read}"
 
 
@@ -63,77 +125,185 @@ def _validated_sources(sources: Sequence[tuple[str, str]]) -> list[tuple[str, st
             raise ReadError(message=f"Source '{alias}' needs a gold dataset id.")
         seen.add(key)
         validated.append((name, str(dataset_id)))
-    validated.sort(key=lambda item: len(item[0]), reverse=True)
     return validated
 
 
-def _bind_sources(sql: str, sources: Sequence[tuple[str, str]]) -> str:
-    bound = sql
-    allowed = {dataset_id.lower() for _alias, dataset_id in sources}
-    for alias, dataset_id in sources:
-        bound = _rewrite_alias(bound, alias, f'gold."{dataset_id}"')
-    if _mentions_bare_gold(bound):
-        raise ReadError(message="Name each gold dataset by its source alias.")
-    _reject_undeclared(bound, allowed, "This view cannot read a dataset that is not one of its sources.")
-    return bound
-
-
-def _guard_read(sql: str, aliases: Sequence[str]) -> None:
-    if _WITH.match(sql):
-        raise ReadError(message="A platinum read is one SELECT from platinum.")
-    if not _references_name(sql, "platinum"):
-        raise ReadError(message="A platinum read must select from platinum.")
-    if _mentions_bare_gold(sql):
-        raise ReadError(message="Name gold datasets in the view, not in the read.")
-    _reject_undeclared(sql, set(), "Name gold datasets in the view, not in the read.")
-    for alias in aliases:
-        if _references_name(sql, alias):
-            raise ReadError(message="Name gold datasets in the view, not in the read.")
-
-
-def _rewrite_alias(sql: str, alias: str, table: str) -> str:
-    pattern = re.compile(
-        rf"""(?P<literal>'(?:''|[^'])*')"""
-        rf"""|(?P<keyword>\b(?:FROM|JOIN|,)\s+){re.escape(alias)}\b(?!\s*\.)"""
-        rf"""|(?P<qual>\b{re.escape(alias)}\b(?=\s*\.))""",
-        re.IGNORECASE,
-    )
-
-    def replace(match: re.Match[str]) -> str:
-        literal = match.group("literal")
-        if literal is not None:
-            return literal
-        keyword = match.group("keyword")
-        if keyword is not None:
-            return f"{keyword}{table}"
-        return table
-
-    return pattern.sub(replace, sql)
-
-
-def _references_name(sql: str, name: str) -> bool:
-    pattern = re.compile(
-        rf"""(?P<literal>'(?:''|[^'])*')"""
-        rf"""|(?P<keyword>\b(?:FROM|JOIN|,)\s+){re.escape(name)}\b(?!\s*\.)"""
-        rf"""|(?P<qual>\b{re.escape(name)}\b(?=\s*\.))""",
-        re.IGNORECASE,
-    )
-    return any(match.group("literal") is None for match in pattern.finditer(sql))
-
-
-def _mentions_bare_gold(sql: str) -> bool:
-    pattern = re.compile(
-        r"""(?P<literal>'(?:''|[^'])*')|(?P<keyword>\b(?:FROM|JOIN|,)\s+)gold\b(?!\s*\.)""",
-        re.IGNORECASE,
-    )
-    return any(match.group("keyword") is not None for match in pattern.finditer(sql))
-
-
-def _reject_undeclared(sql: str, allowed: set[str], message: str) -> None:
-    for match in _QUOTED.finditer(sql):
-        if match.group("schema") is None:
+def _tokenize(sql: str) -> list[_Tok]:
+    """Split ``sql`` into tokens. Whitespace and comments are dropped."""
+    tokens: list[_Tok] = []
+    for match in _TOKEN.finditer(sql):
+        kind = match.lastgroup or "other"
+        text = match.group()
+        if kind == "other" and text in {"'", '"'}:
+            raise ReadError(message="The SQL has an unterminated quote.")
+        if kind == "other" and text == "/" and sql.startswith("/*", match.start()):
+            raise ReadError(message="The SQL has an unterminated comment.")
+        if kind in {"ws", "comment"}:
             continue
-        schema = match.group("schema").lower()
-        name = match.group("name").replace('""', '"').lower()
-        if schema != "gold" or name not in allowed:
-            raise ReadError(message=message)
+        tokens.append(_Tok(kind, text, match.start(), match.end()))
+    _check_shape(tokens)
+    return tokens
+
+
+def _check_shape(tokens: Sequence[_Tok]) -> None:
+    depth = 0
+    for token in tokens:
+        if token.is_punct(";"):
+            raise ReadError(message="Only one SQL statement is allowed.")
+        if token.is_punct("("):
+            depth += 1
+        elif token.is_punct(")"):
+            depth -= 1
+            if depth < 0:
+                raise ReadError(message="The SQL has unbalanced parentheses.")
+    if depth != 0:
+        raise ReadError(message="The SQL has unbalanced parentheses.")
+
+
+def _table_positions(tokens: Sequence[_Tok]) -> list[int]:
+    """Indexes of tokens that sit where a table name is expected.
+
+    That is right after ``FROM`` or ``JOIN``, and after a comma while the
+    current clause at the same parenthesis depth is a ``FROM`` list.
+    """
+    positions: list[int] = []
+    in_from: list[bool] = [False]
+    in_function: list[bool] = [False]
+    for index, token in enumerate(tokens):
+        previous = tokens[index - 1] if index else None
+        if token.is_punct("("):
+            in_from.append(False)
+            in_function.append(previous is not None and previous.is_word(*_FROM_IN_FUNCTION))
+            continue
+        if token.is_punct(")"):
+            in_from.pop()
+            in_function.pop()
+            continue
+        if token.kind == "word":
+            lowered = token.text.lower()
+            if lowered == "join" or (
+                lowered == "from" and not in_function[-1] and not (previous is not None and previous.is_word(_NOT_A_CLAUSE))
+            ):
+                in_from[-1] = True
+                if index + 1 < len(tokens):
+                    positions.append(index + 1)
+            elif lowered in _CLAUSE_WORDS:
+                in_from[-1] = False
+        elif token.is_punct(",") and in_from[-1] and index + 1 < len(tokens):
+            positions.append(index + 1)
+    return positions
+
+
+def _reference(tokens: Sequence[_Tok], index: int) -> tuple[str | None, str | None, int]:
+    """Read the table reference at ``index``.
+
+    Returns ``(schema, name, last_index)``. ``schema`` is set for ``a.b``.
+    ``name`` is ``None`` for a subquery or anything that is not a plain name.
+    """
+    token = tokens[index]
+    if token.is_word("lateral") and index + 1 < len(tokens) and tokens[index + 1].is_punct("("):
+        return None, None, index
+    if token.is_punct("("):
+        return None, None, index
+    first = token.name
+    if first is None:
+        return None, "", index
+    nxt = tokens[index + 1] if index + 1 < len(tokens) else None
+    if nxt is not None and nxt.is_punct("("):
+        return None, "", index  # table function: not allowed
+    if nxt is not None and nxt.is_punct(".") and index + 2 < len(tokens):
+        second = tokens[index + 2]
+        if second.name is not None:
+            return first, second.name, index + 2
+    return None, first, index
+
+
+def _cte_names(tokens: Sequence[_Tok]) -> set[str]:
+    names: set[str] = set()
+    for index in range(1, len(tokens) - 2):
+        name = tokens[index].name
+        if name is None or not tokens[index + 1].is_word("as"):
+            continue
+        after = tokens[index + 2]
+        if after.is_punct("(") or after.is_word("materialized", "not"):
+            before = tokens[index - 1]
+            if before.is_word("with", "recursive") or before.is_punct(","):
+                names.add(name.lower())
+    return names
+
+
+_NOT_SOURCE = "This view cannot read a dataset that is not one of its sources."
+
+
+def _bind_view(sql: str, sources: Sequence[tuple[str, str]]) -> str:
+    tokens = _tokenize(sql)
+    if not tokens or not (tokens[0].is_word("select", "with", "values") or tokens[0].is_punct("(")):
+        raise ReadError(message="The view SQL must be one SELECT.")
+    aliases = {alias.lower(): dataset_id for alias, dataset_id in sources}
+    allowed_ids = {dataset_id.lower() for _alias, dataset_id in sources}
+    ctes = _cte_names(tokens)
+
+    edits: dict[int, str] = {}
+    for index in _table_positions(tokens):
+        schema, name, _last = _reference(tokens, index)
+        if schema is None and name is None:
+            continue  # subquery
+        if schema is None:
+            key = (name or "").lower()
+            if key in aliases:
+                edits[index] = _gold(aliases[key])
+            elif key == "gold":
+                raise ReadError(message="Name each gold dataset by its source alias.")
+            elif key not in ctes:
+                raise ReadError(message=_NOT_SOURCE)
+        elif schema.lower() != "gold" or (name or "").lower() not in allowed_ids:
+            raise ReadError(message=_NOT_SOURCE)
+
+    # A qualifier such as ``employees.id`` names the source by its alias.
+    for index, token in enumerate(tokens[:-1]):
+        name = token.name
+        if name is None or not tokens[index + 1].is_punct("."):
+            continue
+        if index and tokens[index - 1].is_punct("."):
+            continue
+        key = name.lower()
+        if key in aliases and index not in edits:
+            edits[index] = _gold(aliases[key])
+
+    return _apply(sql, tokens, edits)
+
+
+def _gold(dataset_id: str) -> str:
+    return f'gold."{dataset_id}"'
+
+
+def _apply(sql: str, tokens: Sequence[_Tok], edits: dict[int, str]) -> str:
+    out: list[str] = []
+    cursor = 0
+    for index in sorted(edits):
+        token = tokens[index]
+        out.append(sql[cursor : token.start])
+        out.append(edits[index])
+        cursor = token.end
+    out.append(sql[cursor:])
+    return "".join(out)
+
+
+def _guard_read(sql: str) -> None:
+    tokens = _tokenize(sql)
+    if tokens and tokens[0].is_word("with"):
+        raise ReadError(message="A platinum read is one SELECT from platinum.")
+    if not tokens or not (tokens[0].is_word("select", "values") or tokens[0].is_punct("(")):
+        raise ReadError(message="A platinum read is one SELECT from platinum.")
+
+    reads_platinum = False
+    for index in _table_positions(tokens):
+        schema, name, _last = _reference(tokens, index)
+        if schema is None and name is None:
+            continue  # subquery
+        if schema is None and (name or "").lower() == "platinum":
+            reads_platinum = True
+            continue
+        raise ReadError(message="Name gold datasets in the view, not in the read.")
+    if not reads_platinum:
+        raise ReadError(message="A platinum read must select from platinum.")

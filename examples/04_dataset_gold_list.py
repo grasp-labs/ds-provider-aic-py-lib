@@ -17,14 +17,13 @@ from uuid import uuid4
 
 from dotenv import load_dotenv
 from ds_common_logger_py_lib import Logger
-from ds_protocol_http_py_lib.enums import AuthType
 
 from ds_provider_aic_py_lib.dataset.datalake import AICGoldDataset, AICGoldDatasetSettings, GoldListSettings
 from ds_provider_aic_py_lib.enums import HistoryMode, Layer, PublishMode
 from ds_provider_aic_py_lib.linked_service.identity import (
+    AICIdentityBearerAuthSettings,
     AICIdentityLinkedService,
     AICIdentityLinkedServiceSettings,
-    AICIdentityBearerAuthSettings,
 )
 
 load_dotenv()

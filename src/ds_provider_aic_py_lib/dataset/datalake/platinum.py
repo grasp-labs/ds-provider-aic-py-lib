@@ -7,6 +7,12 @@ Read-only view over AIC gold datasets, executed by the fetch API.
 A gold dataset is one entity. A platinum dataset declares the gold
 datasets it may read, the SELECT that joins them, and the grain of that
 result. ``read()`` posts the caller's SELECT on top of that view.
+
+A platinum dataset stores no data. Every ``read()`` is a live query against
+fetch, run with the caller's own grants. The source checks in this module
+catch a malformed or mis-scoped definition early. They are not access
+control, which belongs to fetch. A view reads only its declared gold
+datasets and CTEs it defines. It cannot read another platinum view.
 """
 
 from dataclasses import dataclass, field
@@ -145,13 +151,19 @@ class AICPlatinumDataset(
         offset = 0
         saved = self.checkpoint.get("pagination")
         if isinstance(saved, dict):
-            offset = int(saved.get("offset", 0) or 0)
+            try:
+                offset = int(saved.get("offset", 0) or 0)
+            except (TypeError, ValueError) as exc:
+                raise ReadError(message="The saved pagination offset is not a number.") from exc
+            if offset < 0:
+                raise ReadError(message="The saved pagination offset is negative.")
+        ordered = has_order_by(self.settings.read.sql)
 
         frames = []
         warned = False
         try:
             while True:
-                if offset > 0 and not warned and not has_order_by(sql):
+                if offset > 0 and not warned and not ordered:
                     logger.warning(
                         "Read continues at OFFSET %s without ORDER BY. "
                         "Fetch does not keep a stable row order, so pages can skip or repeat rows.",
