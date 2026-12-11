@@ -1,6 +1,6 @@
 """
 **File:** ``listing.py``
-**Region:** ``ds_provider_aic_py_lib/dataset/utils/listing``
+**Region:** ``ds_provider_aic_py_lib/dataset/datalake/utils/listing``
 
 Query parameters for one page of ``GET /dataset/``.
 """

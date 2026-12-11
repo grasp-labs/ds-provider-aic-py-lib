@@ -17,6 +17,7 @@ class ResourceType(StrEnum):
 
     LINKED_SERVICE_IDENTITY = "ds.resource.linked-service.aic-identity"
     DATASET_GOLD = "ds.resource.dataset.aic-gold"
+    DATASET_PLATINUM = "ds.resource.dataset.aic-platinum"
 
 
 class PublishMode(StrEnum):

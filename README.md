@@ -102,7 +102,7 @@ make test
 make test-cov
 
 # Run one test module
-uv run pytest tests/dataset/test_gold.py -v
+uv run pytest tests/dataset/datalake/test_gold.py -v
 ```
 
 ## Project Structure
@@ -114,7 +114,8 @@ uv run pytest tests/dataset/test_gold.py -v
 ├── docs/source/                     # Sphinx pages
 ├── examples/                        # Live scripts, credentials from .env
 ├── src/ds_provider_aic_py_lib/
-│   ├── dataset/                     # Read-only gold dataset
+│   ├── dataset/                     # Datasets grouped by domain
+│   │   └── datalake/                # AIC Datalake datasets
 │   ├── linked_service/              # AIC identity session
 │   ├── serde/                       # Fetch query deserializer
 │   ├── enums.py
@@ -132,6 +133,8 @@ uv run pytest tests/dataset/test_gold.py -v
 - **Identity linked service**: Client credentials and username/password
   through the HTTP protocol, with AIC defaults
 - **Read-only gold dataset**: Required SQL, with pagination inside ``read()``
+- **Read-only platinum dataset**: A view over declared gold datasets,
+  read through fetch
 - **Fetch deserializer**: Query pages become frames with DuckDB dtypes
 - **Modern Python Tooling**: Uses `uv` for fast dependency management
 - **Type Safety**: Strict mypy configuration with full type hints
@@ -151,6 +154,7 @@ uv run --extra dev python examples/02_linked_service_password.py
 uv run --extra dev python examples/03_dataset_gold_read.py
 uv run --extra dev python examples/04_dataset_gold_list.py
 uv run --extra dev python examples/05_dataset_gold_parallel_read.py
+uv run --extra dev python examples/06_dataset_platinum_read.py
 ```
 
 ## Requirements

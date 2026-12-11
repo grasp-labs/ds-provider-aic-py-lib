@@ -23,7 +23,7 @@ from uuid import uuid4
 
 from ds_protocol_http_py_lib.enums import AuthType
 
-from ds_provider_aic_py_lib.dataset.gold import (
+from ds_provider_aic_py_lib.dataset.datalake import (
     AICGoldDataset,
     AICGoldDatasetSettings,
     GoldReadSettings,
@@ -70,6 +70,8 @@ dataset.output
 - Identity linked service with OAuth2 client credentials and
   username/password login
 - Read-only gold dataset over the fetch API
+- Platinum view over declared gold datasets. `read()` selects from
+  `platinum` and fetch runs the joined statement
 - SQL is required. Name this dataset `gold`. That name is rewritten to
   this dataset id. A quoted reference to another dataset is rejected
   here. Fetch grants decide any other name
