@@ -9,13 +9,13 @@ datasets it may read, the SELECT that joins them, and the grain of that
 result. ``read()`` posts the caller's SELECT on top of that view.
 
 A platinum dataset stores no data. Every ``read()`` is a live query against
-fetch, run with the caller's own grants. The source checks in this module
-catch a malformed or mis-scoped definition early. They are not access
-control, which belongs to fetch. The table references in a view are
-limited to its declared gold datasets and CTEs it defines, so it cannot
-read another platinum view. Fetch also parses every statement itself: it
-allows only listed functions and rejects table functions, so this module
-does not repeat that.
+fetch, run with the caller's own grants. This module does not parse SQL.
+Fetch does, and it decides what a statement may do. Before the first page,
+``read()`` asks fetch which datasets the view and the read touch
+(``POST /query/validate/``) and fails if either reads a dataset the
+definition does not declare. That keeps the declared sources true, so a
+view cannot read another platinum view, but it is not access control:
+grants belong to fetch.
 """
 
 from dataclasses import dataclass, field
@@ -34,7 +34,7 @@ from ...linked_service.identity import AICIdentityLinkedService
 from ...serde.deserializer import FetchQueryDeserializer
 from .utils.frame import concat
 from .utils.sql import has_order_by, statement
-from .utils.view import compile_platinum_query
+from .utils.view import compile_platinum_query, declared_datasets, undeclared_datasets
 
 logger = Logger.get_logger(__name__, package=True)
 
@@ -90,14 +90,6 @@ class AICPlatinumDatasetSettings(DatasetSettings):
     read: PlatinumReadSettings | None = None
     """SELECT over ``platinum``. Required when reading."""
 
-    validate_view: bool = True
-    """Before the first page, ask fetch to bind the view (``POST /query/validate/``).
-
-    Fetch reads no rows for this, only file metadata. It reports an unknown
-    dataset or column before any page is read, and the result columns let ``read()`` check
-    ``primary_key_fields``. A resumed read skips it.
-    """
-
 
 AICPlatinumDatasetSettingsType = TypeVar("AICPlatinumDatasetSettingsType", bound=AICPlatinumDatasetSettings)
 AICIdentityLinkedServiceType = TypeVar("AICIdentityLinkedServiceType", bound=AICIdentityLinkedService[Any])
@@ -137,8 +129,10 @@ class AICPlatinumDataset(
     def read(self) -> None:
         """Post the view and the caller's SELECT, and assign this call's result to ``output``.
 
-        The statement sent to fetch is ``WITH platinum AS ( <view> ) <read>``.
-        Source aliases in the view become ``gold."<dataset id>"``. Fetch stops
+        The statement sent to fetch is ``WITH platinum AS ( <view> ) <read>``,
+        where each source alias is a CTE over ``gold."<dataset id>"`` inside
+        ``platinum``. Before the first page, fetch is asked what the statement
+        reads (see ``_validate``). Fetch stops
         a response at 100_000 rows or 8 MiB, and this call follows truncated
         pages. On a resumed read, ``output`` holds only the pages from the
         saved offset; the caller keeps earlier pages. Keep the same view and
@@ -170,8 +164,8 @@ class AICPlatinumDataset(
             if offset < 0:
                 raise ReadError(message="The saved pagination offset is negative.")
         ordered = has_order_by(self.settings.read.sql)
-        if self.settings.validate_view and offset == 0:
-            self._validate_view()
+        if offset == 0:
+            self._validate(sql)
 
         frames = []
         warned = False
@@ -234,21 +228,40 @@ class AICPlatinumDataset(
         """Release the identity session."""
         self.linked_service.close()
 
-    def _validate_view(self) -> None:
-        """Bind the view in fetch and check that ``primary_key_fields`` are its columns."""
-        sql = compile_platinum_query(
-            self.settings.view.sql,
-            "SELECT * FROM platinum",
-            [(source.alias, str(source.dataset_id)) for source in self.settings.sources],
-        )
-        body = self._post("/query/validate/", sql, self._headers(fresh=False))
-        columns = body.get("columns")
-        if not isinstance(columns, list):
-            raise ReadError(message="Fetch validation returned no column list.")
-        names = {str(column.get("name", "")).lower() for column in columns if isinstance(column, dict)}
+    def _validate(self, sql: str) -> None:
+        """Ask fetch what the view and the read touch, before any page is read.
+
+        Fetch reads file metadata, not rows. It rejects an unknown dataset or
+        column, and answers the datasets and result columns. The view may read
+        only the declared sources and the read may add none. Every
+        ``primary_key_fields`` entry must be a column of the view. A resumed
+        read does not repeat this: fetch accepted the statement already.
+        """
+        sources = [(source.alias, str(source.dataset_id)) for source in self.settings.sources]
+        view_sql = compile_platinum_query(self.settings.view.sql, "SELECT * FROM platinum", sources)
+        view = self._describe(view_sql)
+        extra = undeclared_datasets(view["datasets"], declared_datasets(sources))
+        if extra:
+            raise ReadError(message=f"The view reads datasets it does not declare: {', '.join(extra)}.")
+        names = {str(column.get("name", "")).lower() for column in view["columns"] if isinstance(column, dict)}
         missing = [field for field in self.settings.primary_key_fields if field.lower() not in names]
         if missing:
             raise ReadError(message=f"primary_key_fields are not columns of the view: {', '.join(missing)}.")
+
+        read = self._describe(sql)
+        extra = undeclared_datasets(read["datasets"], view["datasets"])
+        if extra:
+            raise ReadError(message=f"Name gold datasets in the view, not in the read: {', '.join(extra)}.")
+
+    def _describe(self, sql: str) -> dict[str, Any]:
+        body = self._post("/query/validate/", sql, self._headers(fresh=False))
+        datasets = body.get("datasets")
+        columns = body.get("columns")
+        if not isinstance(datasets, list) or not all(isinstance(name, str) for name in datasets):
+            raise ReadError(message="Fetch validation returned no dataset list.")
+        if not isinstance(columns, list):
+            raise ReadError(message="Fetch validation returned no column list.")
+        return {"datasets": datasets, "columns": columns}
 
     def _query(self, sql: str) -> dict[str, Any]:
         fresh = bool(self.settings.read and self.settings.read.fresh)

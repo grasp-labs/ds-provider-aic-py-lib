@@ -60,17 +60,23 @@ Joins belong in the view. Fetch still runs the query. The settings are the
 whole definition:
 
 * ``sources`` names each gold dataset and the alias the view SQL uses.
-  ``read()`` rewrites that alias to ``gold."<dataset id>"``.
+  ``read()`` binds that alias to ``gold."<dataset id>"``.
 * ``view.sql`` is the SELECT that defines the relation.
 * ``primary_key_fields`` is the grain of that relation. It is stored, not
   applied as an ``ORDER BY``.
 * ``read.sql`` is the caller's SELECT. It names the relation ``platinum``.
 
-Before the first page, ``read()`` asks fetch to bind the view with
-``POST /query/validate/``. Fetch reads no rows for this, only file metadata. An unknown dataset
-or column fails there, and every ``primary_key_fields`` entry must be a
-column of the view. A resumed read skips this step. Set
-``validate_view=False`` to turn it off.
+The view names each source by its alias. ``read()`` binds every alias as a
+CTE over ``gold."<dataset id>"`` inside the ``platinum`` definition, so the
+read sees only ``platinum``. This library does not parse SQL. Fetch does.
+
+Before the first page, ``read()`` asks fetch about the view and about the
+whole statement with ``POST /query/validate/``. Fetch reads file metadata for
+this, not rows. An unknown dataset or column fails there. The view may read
+only the declared sources, and the read may not add a dataset the view does
+not read, because fetch reports which datasets each statement touches. Every
+``primary_key_fields`` entry must be a column of the view. A resumed read
+skips this step.
 
 ``read()`` posts ``WITH platinum AS ( <view> ) <read>`` to ``POST /query/``
 and follows truncated pages the same way a gold read does. ``list`` and the
@@ -78,15 +84,12 @@ mutation methods raise ``NotSupportedError``. The fetch catalog is listed
 from a gold dataset.
 
 A platinum dataset stores no data. Every ``read()`` is a live query against
-fetch, run with the caller's own grants. The source checks in this library
-catch a malformed definition early. They are not access control, which
-belongs to fetch. The table references in a view are limited to its declared
-gold datasets and the CTEs it defines, so it cannot read another platinum
-view. Table functions such as ``read_csv``, ``INTO``, and row-locking
-clauses are rejected here. Fetch parses every statement itself and allows
-only listed functions, so this library does not check functions. The paging
-limit above applies here too: a read that spans several pages can mix
-dataset versions.
+fetch, run with the caller's own grants. The declared-source check keeps the
+definition honest, so a view cannot read another platinum view. It is not
+access control, which belongs to fetch. Fetch also decides what a statement
+may do: one SELECT, listed functions only, no table functions. This library
+does not repeat those checks. The paging limit above applies here too: a read
+that spans several pages can mix dataset versions.
 
 Examples
 --------
