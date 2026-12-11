@@ -13,17 +13,21 @@ Each declared source becomes a CTE named by its alias, so the view uses the
 alias as an ordinary table name::
 
     WITH platinum AS (
-    WITH employees AS (SELECT * FROM gold."<dataset id>")
+    WITH "employees" AS (SELECT * FROM gold."<dataset id>")
     SELECT * FROM (
     <view>
     ) AS v
     )
     <read>
 
-The aliases are visible only inside ``platinum``. A read that names one fails
-in fetch as an unknown dataset. Which datasets a statement reads is checked
-from fetch's own answer (``POST /query/validate/``) with
-:func:`undeclared_datasets`.
+The aliases are quoted, so a keyword such as ``order`` works as an alias, and
+fetch matches them without case. They are visible only inside ``platinum``. A
+read that names one fails in fetch as an unknown dataset. Which datasets a
+statement reads is checked from fetch's own answer
+(``POST /query/validate/``) with :func:`undeclared_datasets`. Fetch lists
+every declared source for any statement built this way, because it walks the
+alias CTEs too, so that answer says "nothing outside the declared sources",
+not "the view uses this source".
 """
 
 import re
@@ -57,7 +61,7 @@ def compile_platinum_query(view_sql: str, read_sql: str, sources: Sequence[tuple
     if not read:
         raise ReadError(message="SQL is required.")
 
-    bound = ", ".join(f'{alias} AS (SELECT * FROM gold."{dataset_id}")' for alias, dataset_id in _validated(sources))
+    bound = ", ".join(f'"{alias}" AS (SELECT * FROM gold."{dataset_id}")' for alias, dataset_id in _validated(sources))
     return f"WITH platinum AS (\nWITH {bound}\nSELECT * FROM (\n{view}\n) AS v\n)\n{read}"
 
 

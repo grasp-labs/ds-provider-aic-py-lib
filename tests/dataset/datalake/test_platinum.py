@@ -132,7 +132,7 @@ def _dataset(**overrides: object) -> AICPlatinumDataset:
     settings = AICPlatinumDatasetSettings(
         sources=sources,  # type: ignore[arg-type]
         view=view,  # type: ignore[arg-type]
-        primary_key_fields=["employee_id"],
+        primary_key_fields=overrides.pop("primary_key_fields", ["employee_id"]),  # type: ignore[arg-type]
         read=read,  # type: ignore[arg-type]
     )
     return AICPlatinumDataset(
@@ -144,13 +144,19 @@ def _dataset(**overrides: object) -> AICPlatinumDataset:
     )
 
 
-BOUND = f'employees AS (SELECT * FROM gold."{EMPLOYEES}"), transactions AS (SELECT * FROM gold."{TRANSACTIONS}")'
+BOUND = f'"employees" AS (SELECT * FROM gold."{EMPLOYEES}"), "transactions" AS (SELECT * FROM gold."{TRANSACTIONS}")'
 
 
 def test_compile_binds_sources_as_ctes_around_the_view() -> None:
     """Each alias is a CTE inside platinum. The view and the read are sent as written."""
     sql = compile_platinum_query(VIEW, READ, _pair())
     assert sql == f"WITH platinum AS (\nWITH {BOUND}\nSELECT * FROM (\n{VIEW}\n) AS v\n)\n{READ}"
+
+
+def test_compile_quotes_the_alias_so_a_keyword_can_be_one() -> None:
+    """order is a keyword. Quoted in the CTE, fetch matches the view's use of it without case."""
+    sql = compile_platinum_query('SELECT * FROM "order"', "SELECT * FROM platinum", [("order", str(EMPLOYEES))])
+    assert f'WITH "order" AS (SELECT * FROM gold."{EMPLOYEES}")' in sql
 
 
 def test_compile_gives_a_trailing_view_comment_its_own_line() -> None:
@@ -203,10 +209,9 @@ def test_read_posts_the_wrapped_statement() -> None:
     dataset.read()
 
     assert paths == ["/validate/", "/validate/", "/"]
-    view_check, read_check, query = _sent(dataset)
+    statement_check, view_check, query = _sent(dataset)
+    assert statement_check[1] == query[1] == compile_platinum_query(VIEW, READ, _pair())
     assert view_check[1] == compile_platinum_query(VIEW, "SELECT * FROM platinum", _pair())
-    assert query[1] == compile_platinum_query(VIEW, READ, _pair())
-    assert read_check[1] == query[1]
     assert dataset.output["n"].tolist() == [1]
     assert "pagination" not in dataset.checkpoint
     assert dataset.operation.success is True
@@ -336,8 +341,8 @@ def test_close_and_type() -> None:
     dataset.linked_service._http.close.assert_called_once()
 
 
-def test_view_reading_an_undeclared_dataset_fails_before_any_page() -> None:
-    """Fetch reports every dataset the view touches. An extra one is not a declared source."""
+def test_statement_reading_an_undeclared_dataset_fails_before_any_page() -> None:
+    """Fetch reports every dataset the statement touches. An extra one is not a declared source."""
     other = "gold.99999999-9999-4999-8999-999999999999"
     dataset = _dataset()
     paths = _wire(dataset, validations=[_validation(datasets=[f"gold.{EMPLOYEES}", other])])
@@ -358,31 +363,13 @@ def test_any_other_dataset_name_is_undeclared(name: str) -> None:
         dataset.read()
 
 
-def test_read_adding_a_dataset_the_view_does_not_read_fails() -> None:
-    """The read names datasets through the view, not directly."""
-    extra = f"gold.{EMPLOYEES}"
-    dataset = _dataset(view=PlatinumViewSettings(sql="SELECT * FROM transactions"))
-    paths = _wire(
-        dataset,
-        validations=[
-            _validation(datasets=[f"gold.{TRANSACTIONS}"]),
-            _validation(datasets=[f"gold.{TRANSACTIONS}", extra]),
-        ],
-    )
-
-    with pytest.raises(ReadError, match="Name gold datasets in the view"):
-        dataset.read()
-
-    assert paths == ["/validate/", "/validate/"]
-
-
 def test_dataset_names_from_fetch_compare_without_case() -> None:
     """Fetch lower-cases names. A declared id in capitals still matches."""
     dataset = _dataset()
     _wire(
         dataset,
         _response(_page([[1]], truncated=False)),
-        validations=[_validation(datasets=[f"GOLD.{EMPLOYEES}".upper()]), _validation(datasets=[f"gold.{EMPLOYEES}"])],
+        validations=[_validation(datasets=[f"GOLD.{EMPLOYEES}".upper()]), _validation()],
     )
     dataset.read()
     assert dataset.output["n"].tolist() == [1]
@@ -391,18 +378,28 @@ def test_dataset_names_from_fetch_compare_without_case() -> None:
 def test_primary_key_must_be_a_view_column() -> None:
     """primary_key_fields must be columns of the view. No page is read."""
     dataset = _dataset()
-    paths = _wire(dataset, validations=[_validation(columns=("name", "amount"))])
+    paths = _wire(dataset, validations=[_validation(), _validation(columns=("name", "amount"))])
 
     with pytest.raises(ReadError, match=r"primary_key_fields.*employee_id"):
         dataset.read()
 
-    assert paths == ["/validate/"]
+    assert paths == ["/validate/", "/validate/"]
+
+
+def test_without_primary_key_fields_the_view_is_not_described() -> None:
+    """The view-only call exists only to check the key columns."""
+    dataset = _dataset(primary_key_fields=[])
+    paths = _wire(dataset, _response(_page([[1]], truncated=False)))
+
+    dataset.read()
+
+    assert paths == ["/validate/", "/"]
 
 
 def test_primary_key_columns_compare_without_case() -> None:
     """DuckDB column names are case-insensitive."""
     dataset = _dataset()
-    _wire(dataset, _response(_page([[1]], truncated=False)), validations=[_validation(columns=("EMPLOYEE_ID",)), _validation()])
+    _wire(dataset, _response(_page([[1]], truncated=False)), validations=[_validation(), _validation(columns=("EMPLOYEE_ID",))])
     dataset.read()
 
 
@@ -437,20 +434,33 @@ def test_validation_without_a_dataset_list_is_rejected(body: dict[str, object]) 
 def test_validation_without_a_column_list_is_rejected() -> None:
     """The columns are needed for the primary key check."""
     dataset = _dataset()
-    _wire(dataset, validations=[_response({"sql": "x", "datasets": []})])
+    _wire(dataset, validations=[_validation(), _response({"sql": "x", "datasets": []})])
     with pytest.raises(ReadError, match="no column list"):
         dataset.read()
 
 
-def test_resumed_read_skips_validation() -> None:
-    """A checkpoint means fetch accepted the statement once. Go straight to the page."""
+def test_resumed_read_checks_the_datasets_but_not_the_columns() -> None:
+    """Settings may change between runs, so the declared-source check repeats. The key columns are not re-read."""
     dataset = _dataset()
     dataset.checkpoint = {"pagination": {"offset": 5}}
     paths = _wire(dataset, _response(_page([[6]], truncated=False)))
 
     dataset.read()
 
-    assert paths == ["/"]
+    assert paths == ["/validate/", "/"]
+
+
+def test_resumed_read_rejects_an_undeclared_dataset() -> None:
+    """A checkpoint is not a pass: the statement is checked again before the next page."""
+    dataset = _dataset()
+    dataset.checkpoint = {"pagination": {"offset": 5}}
+    paths = _wire(dataset, validations=[_validation(datasets=["public.users"])])
+
+    with pytest.raises(ReadError, match="does not declare"):
+        dataset.read()
+
+    assert paths == ["/validate/"]
+    assert dataset.checkpoint["pagination"] == {"offset": 5}
 
 
 def test_checkpoint_with_offset_zero_still_validates() -> None:

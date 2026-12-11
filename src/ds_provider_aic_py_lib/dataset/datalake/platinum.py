@@ -11,11 +11,13 @@ result. ``read()`` posts the caller's SELECT on top of that view.
 A platinum dataset stores no data. Every ``read()`` is a live query against
 fetch, run with the caller's own grants. This module does not parse SQL.
 Fetch does, and it decides what a statement may do. Before the first page,
-``read()`` asks fetch which datasets the view and the read touch
-(``POST /query/validate/``) and fails if either reads a dataset the
-definition does not declare. That keeps the declared sources true, so a
-view cannot read another platinum view, but it is not access control:
-grants belong to fetch.
+``read()`` asks fetch which datasets the statement touches
+(``POST /query/validate/``) and fails if it reads a dataset the definition
+does not declare. That keeps the declared sources true, so a platinum
+dataset cannot read another platinum view, but it is not access control:
+grants belong to fetch. A read may also name a declared gold dataset
+directly. This module cannot tell that apart from the view's own use of it
+without parsing SQL, which is left to fetch.
 """
 
 from dataclasses import dataclass, field
@@ -164,8 +166,7 @@ class AICPlatinumDataset(
             if offset < 0:
                 raise ReadError(message="The saved pagination offset is negative.")
         ordered = has_order_by(self.settings.read.sql)
-        if offset == 0:
-            self._validate(sql)
+        self._validate(sql, columns=offset == 0)
 
         frames = []
         warned = False
@@ -228,40 +229,35 @@ class AICPlatinumDataset(
         """Release the identity session."""
         self.linked_service.close()
 
-    def _validate(self, sql: str) -> None:
-        """Ask fetch what the view and the read touch, before any page is read.
+    def _validate(self, sql: str, *, columns: bool) -> None:
+        """Ask fetch what the statement touches, before any page is read.
 
         Fetch reads file metadata, not rows. It rejects an unknown dataset or
-        column, and answers the datasets and result columns. The view may read
-        only the declared sources and the read may add none. Every
-        ``primary_key_fields`` entry must be a column of the view. A resumed
-        read does not repeat this: fetch accepted the statement already.
+        column and answers the datasets the statement reads. Those must all be
+        declared sources. On a fresh read, with ``columns``, every
+        ``primary_key_fields`` entry must also be a column of the view. A
+        resumed read repeats the dataset check, because the settings may have
+        changed since the checkpoint, and skips the column check.
         """
         sources = [(source.alias, str(source.dataset_id)) for source in self.settings.sources]
-        view_sql = compile_platinum_query(self.settings.view.sql, "SELECT * FROM platinum", sources)
-        view = self._describe(view_sql)
-        extra = undeclared_datasets(view["datasets"], declared_datasets(sources))
+        reported = self._describe(sql).get("datasets")
+        if not isinstance(reported, list) or not all(isinstance(name, str) for name in reported):
+            raise ReadError(message="Fetch validation returned no dataset list.")
+        extra = undeclared_datasets(reported, declared_datasets(sources))
         if extra:
-            raise ReadError(message=f"The view reads datasets it does not declare: {', '.join(extra)}.")
-        names = {str(column.get("name", "")).lower() for column in view["columns"] if isinstance(column, dict)}
-        missing = [field for field in self.settings.primary_key_fields if field.lower() not in names]
-        if missing:
-            raise ReadError(message=f"primary_key_fields are not columns of the view: {', '.join(missing)}.")
-
-        read = self._describe(sql)
-        extra = undeclared_datasets(read["datasets"], view["datasets"])
-        if extra:
-            raise ReadError(message=f"Name gold datasets in the view, not in the read: {', '.join(extra)}.")
+            raise ReadError(message=f"The statement reads datasets it does not declare: {', '.join(extra)}.")
+        if columns and self.settings.primary_key_fields:
+            view_sql = compile_platinum_query(self.settings.view.sql, "SELECT * FROM platinum", sources)
+            found = self._describe(view_sql).get("columns")
+            if not isinstance(found, list):
+                raise ReadError(message="Fetch validation returned no column list.")
+            names = {str(column.get("name", "")).lower() for column in found if isinstance(column, dict)}
+            missing = [field for field in self.settings.primary_key_fields if field.lower() not in names]
+            if missing:
+                raise ReadError(message=f"primary_key_fields are not columns of the view: {', '.join(missing)}.")
 
     def _describe(self, sql: str) -> dict[str, Any]:
-        body = self._post("/query/validate/", sql, self._headers(fresh=False))
-        datasets = body.get("datasets")
-        columns = body.get("columns")
-        if not isinstance(datasets, list) or not all(isinstance(name, str) for name in datasets):
-            raise ReadError(message="Fetch validation returned no dataset list.")
-        if not isinstance(columns, list):
-            raise ReadError(message="Fetch validation returned no column list.")
-        return {"datasets": datasets, "columns": columns}
+        return self._post("/query/validate/", sql, self._headers(fresh=False))
 
     def _query(self, sql: str) -> dict[str, Any]:
         fresh = bool(self.settings.read and self.settings.read.fresh)

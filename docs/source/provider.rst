@@ -70,13 +70,15 @@ The view names each source by its alias. ``read()`` binds every alias as a
 CTE over ``gold."<dataset id>"`` inside the ``platinum`` definition, so the
 read sees only ``platinum``. This library does not parse SQL. Fetch does.
 
-Before the first page, ``read()`` asks fetch about the view and about the
-whole statement with ``POST /query/validate/``. Fetch reads file metadata for
-this, not rows. An unknown dataset or column fails there. The view may read
-only the declared sources, and the read may not add a dataset the view does
-not read, because fetch reports which datasets each statement touches. Every
-``primary_key_fields`` entry must be a column of the view. A resumed read
-skips this step.
+Before the first page, ``read()`` asks fetch about the whole statement with
+``POST /query/validate/``. Fetch reads file metadata for this, not rows. An
+unknown dataset or column fails there. Fetch reports which datasets the
+statement touches, and every one must be a declared source. On a fresh read
+fetch is asked once more about the view alone, so that every
+``primary_key_fields`` entry can be checked against its columns. A resumed
+read repeats the dataset check and skips the column check. A read may name a
+declared gold dataset directly. This library cannot tell that apart from the
+view's own use of it without parsing SQL, so it does not try.
 
 ``read()`` posts ``WITH platinum AS ( <view> ) <read>`` to ``POST /query/``
 and follows truncated pages the same way a gold read does. ``list`` and the
