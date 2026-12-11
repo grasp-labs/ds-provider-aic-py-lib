@@ -25,7 +25,11 @@ from ds_provider_aic_py_lib.dataset.datalake import (
     PlatinumReadSettings,
     PlatinumViewSettings,
 )
-from ds_provider_aic_py_lib.dataset.datalake.utils.view import compile_platinum_query
+from ds_provider_aic_py_lib.dataset.datalake.utils.view import (
+    compile_platinum_query,
+    declared_datasets,
+    undeclared_datasets,
+)
 from ds_provider_aic_py_lib.enums import ResourceType
 from ds_provider_aic_py_lib.linked_service.identity import (
     AICIdentityLinkedService,
@@ -85,6 +89,42 @@ def _page(rows: list[list[object]], *, truncated: bool) -> dict[str, object]:
     }
 
 
+def _validation(datasets: list[str] | None = None, columns: tuple[str, ...] = ("employee_id", "name", "amount")) -> MagicMock:
+    """What fetch answers to ``POST /query/validate/``."""
+    names = [f"gold.{EMPLOYEES}", f"gold.{TRANSACTIONS}"] if datasets is None else datasets
+    return _response({"sql": "x", "datasets": names, "columns": [{"name": c, "type": "BIGINT"} for c in columns]})
+
+
+def _wire(dataset: AICPlatinumDataset, *pages: object, validations: list[object] | None = None) -> list[str]:
+    """Route fetch calls. Validate calls get ``validations`` (default: a valid view). Query calls get ``pages`` in order.
+
+    An item that is an exception is raised. Returns the URL paths called, in order.
+    """
+    queue = list(pages)
+    checks = list(validations) if validations is not None else None
+    paths: list[str] = []
+
+    def post(**kwargs: object) -> object:
+        url = str(kwargs["url"])
+        paths.append(url.rsplit("/query", 1)[1])
+        validating = url.endswith("/query/validate/")
+        item = (checks.pop(0) if checks else _validation()) if validating else queue.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    dataset.linked_service.connection.post.side_effect = post
+    return paths
+
+
+def _sent(dataset: AICPlatinumDataset) -> list[tuple[str, str]]:
+    """``(path, sql)`` for every call made."""
+    return [
+        (str(call.kwargs["url"]).rsplit("/query", 1)[1], str(call.kwargs["json"]["sql"]))
+        for call in dataset.linked_service.connection.post.call_args_list
+    ]
+
+
 def _dataset(**overrides: object) -> AICPlatinumDataset:
     read = overrides.pop("read", PlatinumReadSettings(sql=READ))
     view = overrides.pop("view", PlatinumViewSettings(sql=VIEW))
@@ -92,7 +132,7 @@ def _dataset(**overrides: object) -> AICPlatinumDataset:
     settings = AICPlatinumDatasetSettings(
         sources=sources,  # type: ignore[arg-type]
         view=view,  # type: ignore[arg-type]
-        primary_key_fields=["employee_id"],
+        primary_key_fields=overrides.pop("primary_key_fields", ["employee_id"]),  # type: ignore[arg-type]
         read=read,  # type: ignore[arg-type]
     )
     return AICPlatinumDataset(
@@ -104,73 +144,77 @@ def _dataset(**overrides: object) -> AICPlatinumDataset:
     )
 
 
-def test_read_posts_the_view_under_the_caller_select() -> None:
-    """Aliases become gold ids. The caller SELECT stays on platinum."""
-    dataset = _dataset()
-    dataset.linked_service.connection.post.return_value = _response(_page([[1]], truncated=False))
-
-    dataset.read()
-
-    posted = dataset.linked_service.connection.post.call_args.kwargs["json"]["sql"]
-    assert posted == (
-        "WITH platinum AS (\n"
-        "SELECT e.employee_id, e.name, t.amount\n"
-        f'FROM gold."{EMPLOYEES}" e\n'
-        f'JOIN gold."{TRANSACTIONS}" t ON t.employee_id = e.employee_id\n'
-        ")\n"
-        "SELECT name, amount FROM platinum WHERE amount > 10 ORDER BY employee_id"
-    )
-    assert "pagination" not in dataset.checkpoint
-    assert dataset.operation.success is True
+BOUND = f'"employees" AS (SELECT * FROM gold."{EMPLOYEES}"), "transactions" AS (SELECT * FROM gold."{TRANSACTIONS}")'
 
 
-def test_compile_rewrites_qualifiers_and_keeps_string_literals() -> None:
-    """A qualifier uses the gold id. A quoted id inside a string stays text."""
-    other = "99999999-9999-4999-8999-999999999999"
-    sql = compile_platinum_query(
-        f"SELECT employees.employee_id FROM employees WHERE note = 'gold.\"{other}\"'",
-        "SELECT employee_id FROM platinum",
-        [("employees", str(EMPLOYEES))],
-    )
-    assert f'gold."{EMPLOYEES}".employee_id' in sql
-    assert f'FROM gold."{EMPLOYEES}"' in sql
-    assert f"note = 'gold.\"{other}\"'" in sql
+def test_compile_binds_sources_as_ctes_around_the_view() -> None:
+    """Each alias is a CTE inside platinum. The view and the read are sent as written."""
+    sql = compile_platinum_query(VIEW, READ, _pair())
+    assert sql == f"WITH platinum AS (\nWITH {BOUND}\nSELECT * FROM (\n{VIEW}\n) AS v\n)\n{READ}"
 
 
-def test_compile_accepts_a_declared_quoted_gold_id() -> None:
-    """The view may name a source by its gold id as well as by its alias."""
-    sql = compile_platinum_query(
-        f'SELECT employee_id FROM gold."{EMPLOYEES}"',
-        "SELECT employee_id FROM platinum",
-        [("employees", str(EMPLOYEES))],
-    )
-    assert f'gold."{EMPLOYEES}"' in sql
+def test_compile_quotes_the_alias_so_a_keyword_can_be_one() -> None:
+    """order is a keyword. Quoted in the CTE, fetch matches the view's use of it without case."""
+    sql = compile_platinum_query('SELECT * FROM "order"', "SELECT * FROM platinum", [("order", str(EMPLOYEES))])
+    assert f'WITH "order" AS (SELECT * FROM gold."{EMPLOYEES}")' in sql
+
+
+def test_compile_gives_a_trailing_view_comment_its_own_line() -> None:
+    """A comment at the end of the view cannot swallow the closing parenthesis."""
+    sql = compile_platinum_query("SELECT 1 FROM employees -- note", "SELECT * FROM platinum", _pair())
+    assert "-- note\n) AS v" in sql
+
+
+def test_compile_strips_trailing_semicolons() -> None:
+    """One trailing semicolon on the view or the read is dropped."""
+    sql = compile_platinum_query("SELECT 1 FROM employees;", "SELECT * FROM platinum;", _pair())
+    assert ";" not in sql
 
 
 @pytest.mark.parametrize(
     ("view", "read", "sources", "match"),
     [
-        ("", READ, [("employees", str(EMPLOYEES))], "view SQL is required"),
-        (VIEW, "  ", [("employees", str(EMPLOYEES))], "SQL is required"),
+        ("", READ, _pair(), "view SQL is required"),
+        (VIEW, "  ", _pair(), "SQL is required"),
         (VIEW, READ, [], "at least one gold source"),
         (VIEW, READ, [("gold", str(EMPLOYEES))], "cannot be used"),
+        (VIEW, READ, [("Platinum", str(EMPLOYEES))], "cannot be used"),
         (VIEW, READ, [("1bad", str(EMPLOYEES))], "cannot be used"),
+        (VIEW, READ, [("a b", str(EMPLOYEES))], "cannot be used"),
         (VIEW, READ, [("employees", str(EMPLOYEES)), ("Employees", str(TRANSACTIONS))], "more than once"),
         (VIEW, READ, [("employees", "  ")], "needs a gold dataset id"),
-        ("SELECT 1 FROM gold", READ, [("employees", str(EMPLOYEES))], "source alias"),
-        (f'SELECT 1 FROM gold."{TRANSACTIONS}"', READ, [("employees", str(EMPLOYEES))], "not one of its sources"),
-        ('SELECT 1 FROM silver."abc"', READ, [("employees", str(EMPLOYEES))], "not one of its sources"),
-        (VIEW, "WITH recent AS (SELECT 1) SELECT * FROM platinum", _pair(), "one SELECT"),
-        (VIEW, "SELECT 1", _pair(), "must select from platinum"),
-        (VIEW, "SELECT * FROM platinum JOIN gold g ON true", _pair(), "not in the read"),
-        (VIEW, f'SELECT * FROM platinum JOIN gold."{EMPLOYEES}" g ON true', _pair(), "not in the read"),
-        (VIEW, "SELECT * FROM platinum JOIN employees e ON true", _pair(), "not in the read"),
+        (VIEW, READ, [("employees", 'a"b')], "not allowed"),
+        (VIEW, READ, [("employees", "a b")], "not allowed"),
     ],
 )
-def test_compile_rejects_a_broken_contract(view: str, read: str, sources: list[tuple[str, str]], match: str) -> None:
-    """The view, its sources, and the read are one contract."""
+def test_compile_rejects_an_unusable_alias_or_id(view: str, read: str, sources: list[tuple[str, str]], match: str) -> None:
+    """The alias and the dataset id are written into the statement, so they must be plain."""
     with pytest.raises(ReadError, match=match):
         compile_platinum_query(view, read, sources)
+
+
+def test_declared_and_undeclared_datasets_compare_without_case() -> None:
+    """Fetch reports lower-case names. Declared ids may have any case."""
+    declared = declared_datasets([("emp", "ABCDEF12-0000-4000-8000-000000000000")])
+    assert declared == {"gold.abcdef12-0000-4000-8000-000000000000"}
+    assert undeclared_datasets(["GOLD.abcdef12-0000-4000-8000-000000000000"], declared) == []
+    assert undeclared_datasets(["gold.zzz", "public.users", "gold.zzz"], declared) == ["gold.zzz", "public.users"]
+
+
+def test_read_posts_the_wrapped_statement() -> None:
+    """Fetch is validated twice, then asked for the rows with the same statement."""
+    dataset = _dataset()
+    paths = _wire(dataset, _response(_page([[1]], truncated=False)))
+
+    dataset.read()
+
+    assert paths == ["/validate/", "/validate/", "/"]
+    statement_check, view_check, query = _sent(dataset)
+    assert statement_check[1] == query[1] == compile_platinum_query(VIEW, READ, _pair())
+    assert view_check[1] == compile_platinum_query(VIEW, "SELECT * FROM platinum", _pair())
+    assert dataset.output["n"].tolist() == [1]
+    assert "pagination" not in dataset.checkpoint
+    assert dataset.operation.success is True
 
 
 def test_read_requires_sql() -> None:
@@ -183,10 +227,7 @@ def test_read_requires_sql() -> None:
 def test_read_warns_when_later_pages_have_no_order_by(caplog: pytest.LogCaptureFixture) -> None:
     """A multi-page read without ORDER BY warns once and still returns the rows."""
     dataset = _dataset(read=PlatinumReadSettings(sql="SELECT name FROM platinum"))
-    dataset.linked_service.connection.post.side_effect = [
-        _response(_page([[1]], truncated=True)),
-        _response(_page([[2]], truncated=False)),
-    ]
+    _wire(dataset, _response(_page([[1]], truncated=True)), _response(_page([[2]], truncated=False)))
 
     with caplog.at_level(logging.WARNING):
         dataset.read()
@@ -196,13 +237,22 @@ def test_read_warns_when_later_pages_have_no_order_by(caplog: pytest.LogCaptureF
     assert dataset.checkpoint.get("pagination") is None
 
 
+def test_read_warns_when_only_the_view_has_order_by(caplog: pytest.LogCaptureFixture) -> None:
+    """An ORDER BY inside the view does not order the caller's SELECT."""
+    dataset = _dataset(
+        view=PlatinumViewSettings(sql="SELECT * FROM employees ORDER BY employee_id"),
+        read=PlatinumReadSettings(sql="SELECT n FROM platinum"),
+    )
+    _wire(dataset, _response(_page([[1]], truncated=True)), _response(_page([[2]], truncated=False)))
+    with caplog.at_level(logging.WARNING):
+        dataset.read()
+    assert caplog.text.count("without ORDER BY") == 1
+
+
 def test_read_keeps_partial_output_when_a_later_page_fails() -> None:
     """A failed later page leaves the rows already fetched and the next offset."""
     dataset = _dataset()
-    dataset.linked_service.connection.post.side_effect = [
-        _response(_page([[3]], truncated=True)),
-        ConnectionError(message="fetch down"),
-    ]
+    _wire(dataset, _response(_page([[3]], truncated=True)), ConnectionError(message="fetch down"))
 
     with pytest.raises(ReadError, match="fetch down"):
         dataset.read()
@@ -216,20 +266,19 @@ def test_read_raises_when_a_truncated_page_has_no_rows() -> None:
     """A truncated page with no continuation fails and keeps the checkpoint."""
     dataset = _dataset()
     dataset.checkpoint = {"pagination": {"offset": 4}}
-    dataset.linked_service.connection.post.return_value = _response(_page([], truncated=True))
+    _wire(dataset, _response(_page([], truncated=True)))
 
     with pytest.raises(ReadError, match="no rows to continue"):
         dataset.read()
 
     assert dataset.checkpoint["pagination"] == {"offset": 4}
-    posted = dataset.linked_service.connection.post.call_args.kwargs["json"]["sql"]
-    assert "OFFSET 4" in posted
+    assert "OFFSET 4" in _sent(dataset)[-1][1]
 
 
 def test_fresh_read_sends_cache_control() -> None:
-    """fresh asks fetch to skip its cache."""
+    """fresh asks fetch to skip its cache for the data request."""
     dataset = _dataset(read=PlatinumReadSettings(sql=READ, fresh=True))
-    dataset.linked_service.connection.post.return_value = _response(_page([[1]], truncated=False))
+    _wire(dataset, _response(_page([[1]], truncated=False)))
 
     dataset.read()
 
@@ -240,10 +289,11 @@ def test_fresh_read_sends_cache_control() -> None:
 def test_read_wraps_a_bad_later_page_and_keeps_earlier_rows() -> None:
     """A page that cannot be deserialized is still a ReadError after partial output."""
     dataset = _dataset()
-    dataset.linked_service.connection.post.side_effect = [
+    _wire(
+        dataset,
         _response(_page([[1]], truncated=True)),
         _response({"columns": [{"name": "n", "type": "BIGINT"}], "rows": "nope", "truncated": False, "row_count": 0}),
-    ]
+    )
 
     with pytest.raises(ReadError, match="rows"):
         dataset.read()
@@ -257,9 +307,18 @@ def test_read_rejects_a_non_object_body() -> None:
     dataset = _dataset()
     response = MagicMock()
     response.json.return_value = []
-    dataset.linked_service.connection.post.return_value = response
+    _wire(dataset, response)
 
     with pytest.raises(ReadError, match="not an object"):
+        dataset.read()
+
+
+@pytest.mark.parametrize("offset", ["abc", -3])
+def test_read_rejects_a_corrupt_checkpoint_offset(offset: object) -> None:
+    """A bad saved offset is a ReadError, not a ValueError."""
+    dataset = _dataset()
+    dataset.checkpoint = {"pagination": {"offset": offset}}
+    with pytest.raises(ReadError, match="offset"):
         dataset.read()
 
 
@@ -280,3 +339,136 @@ def test_close_and_type() -> None:
     assert dataset.serializer is None
     dataset.close()
     dataset.linked_service._http.close.assert_called_once()
+
+
+def test_statement_reading_an_undeclared_dataset_fails_before_any_page() -> None:
+    """Fetch reports every dataset the statement touches. An extra one is not a declared source."""
+    other = "gold.99999999-9999-4999-8999-999999999999"
+    dataset = _dataset()
+    paths = _wire(dataset, validations=[_validation(datasets=[f"gold.{EMPLOYEES}", other])])
+
+    with pytest.raises(ReadError, match=r"does not declare.*99999999"):
+        dataset.read()
+
+    assert paths == ["/validate/"]
+    assert dataset.output.empty
+
+
+@pytest.mark.parametrize("name", ["public.users", "silver.abc", "gold.zzz"])
+def test_any_other_dataset_name_is_undeclared(name: str) -> None:
+    """Schemas other than the declared gold ids are caught from fetch's own answer."""
+    dataset = _dataset()
+    _wire(dataset, validations=[_validation(datasets=[name])])
+    with pytest.raises(ReadError, match="does not declare"):
+        dataset.read()
+
+
+def test_dataset_names_from_fetch_compare_without_case() -> None:
+    """Fetch lower-cases names. A declared id in capitals still matches."""
+    dataset = _dataset()
+    _wire(
+        dataset,
+        _response(_page([[1]], truncated=False)),
+        validations=[_validation(datasets=[f"GOLD.{EMPLOYEES}".upper()]), _validation()],
+    )
+    dataset.read()
+    assert dataset.output["n"].tolist() == [1]
+
+
+def test_primary_key_must_be_a_view_column() -> None:
+    """primary_key_fields must be columns of the view. No page is read."""
+    dataset = _dataset()
+    paths = _wire(dataset, validations=[_validation(), _validation(columns=("name", "amount"))])
+
+    with pytest.raises(ReadError, match=r"primary_key_fields.*employee_id"):
+        dataset.read()
+
+    assert paths == ["/validate/", "/validate/"]
+
+
+def test_without_primary_key_fields_the_view_is_not_described() -> None:
+    """The view-only call exists only to check the key columns."""
+    dataset = _dataset(primary_key_fields=[])
+    paths = _wire(dataset, _response(_page([[1]], truncated=False)))
+
+    dataset.read()
+
+    assert paths == ["/validate/", "/"]
+
+
+def test_primary_key_columns_compare_without_case() -> None:
+    """DuckDB column names are case-insensitive."""
+    dataset = _dataset()
+    _wire(dataset, _response(_page([[1]], truncated=False)), validations=[_validation(), _validation(columns=("EMPLOYEE_ID",))])
+    dataset.read()
+
+
+def test_validation_error_keeps_status_and_details_and_clears_output() -> None:
+    """A fetch 422 keeps its status code and details, and the old output is not left behind."""
+    dataset = _dataset()
+    _wire(dataset, _response(_page([[1]], truncated=False)))
+    dataset.read()
+    assert dataset.output["n"].tolist() == [1]
+
+    _wire(dataset, validations=[ConnectionError(message="column x not found", status_code=422, details={"field": "sql"})])
+    with pytest.raises(ReadError, match="column x not found") as caught:
+        dataset.read()
+
+    assert caught.value.status_code == 422
+    assert caught.value.details == {"field": "sql"}
+    assert dataset.output.empty
+
+
+@pytest.mark.parametrize(
+    "body",
+    [{"sql": "x", "columns": []}, {"sql": "x", "datasets": "gold.x", "columns": []}, {"sql": "x", "datasets": [1], "columns": []}],
+)
+def test_validation_without_a_dataset_list_is_rejected(body: dict[str, object]) -> None:
+    """The validation body is checked, not trusted."""
+    dataset = _dataset()
+    _wire(dataset, validations=[_response(body)])
+    with pytest.raises(ReadError, match="no dataset list"):
+        dataset.read()
+
+
+def test_validation_without_a_column_list_is_rejected() -> None:
+    """The columns are needed for the primary key check."""
+    dataset = _dataset()
+    _wire(dataset, validations=[_validation(), _response({"sql": "x", "datasets": []})])
+    with pytest.raises(ReadError, match="no column list"):
+        dataset.read()
+
+
+def test_resumed_read_checks_the_datasets_but_not_the_columns() -> None:
+    """Settings may change between runs, so the declared-source check repeats. The key columns are not re-read."""
+    dataset = _dataset()
+    dataset.checkpoint = {"pagination": {"offset": 5}}
+    paths = _wire(dataset, _response(_page([[6]], truncated=False)))
+
+    dataset.read()
+
+    assert paths == ["/validate/", "/"]
+
+
+def test_resumed_read_rejects_an_undeclared_dataset() -> None:
+    """A checkpoint is not a pass: the statement is checked again before the next page."""
+    dataset = _dataset()
+    dataset.checkpoint = {"pagination": {"offset": 5}}
+    paths = _wire(dataset, validations=[_validation(datasets=["public.users"])])
+
+    with pytest.raises(ReadError, match="does not declare"):
+        dataset.read()
+
+    assert paths == ["/validate/"]
+    assert dataset.checkpoint["pagination"] == {"offset": 5}
+
+
+def test_checkpoint_with_offset_zero_still_validates() -> None:
+    """Only an offset above zero skips validation."""
+    dataset = _dataset()
+    dataset.checkpoint = {"pagination": {"offset": 0}}
+    paths = _wire(dataset, _response(_page([[1]], truncated=False)))
+
+    dataset.read()
+
+    assert paths == ["/validate/", "/validate/", "/"]

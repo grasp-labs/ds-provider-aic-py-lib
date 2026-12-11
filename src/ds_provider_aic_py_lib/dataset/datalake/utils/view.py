@@ -2,28 +2,49 @@
 **File:** ``view.py``
 **Region:** ``ds_provider_aic_py_lib/dataset/datalake/utils/view``
 
-Compile a platinum view and the caller's SELECT into one fetch statement.
+Build one fetch statement from a platinum view and the caller's SELECT.
+
+This module does not parse SQL. Fetch parses every statement itself, with
+DuckDB's own parser, and decides what is allowed: one SELECT, listed
+functions only, no table functions, and grants per caller. Parsing again
+here would only drift from that.
+
+Each declared source becomes a CTE named by its alias, so the view uses the
+alias as an ordinary table name::
+
+    WITH platinum AS (
+    WITH "employees" AS (SELECT * FROM gold."<dataset id>")
+    SELECT * FROM (
+    <view>
+    ) AS v
+    )
+    <read>
+
+The aliases are quoted, so a keyword such as ``order`` works as an alias, and
+fetch matches them without case. They are visible only inside ``platinum``. A
+read that names one fails in fetch as an unknown dataset. Which datasets a
+statement reads is checked from fetch's own answer
+(``POST /query/validate/``) with :func:`undeclared_datasets`. Fetch lists
+every declared source for any statement built this way, because it walks the
+alias CTEs too, so that answer says "nothing outside the declared sources",
+not "the view uses this source".
 """
 
 import re
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 
 from ds_resource_plugin_py_lib.common.resource.dataset.errors import ReadError
 
 _IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 _RESERVED = frozenset({"platinum", "gold", "silver", "bronze"})
-_WITH = re.compile(r"(?is)\s*with\b")
-_QUOTED = re.compile(
-    r"""(?P<literal>'(?:''|[^'])*')|(?P<schema>gold|silver|bronze)\s*\.\s*"(?P<name>(?:[^"]|"")*)\"""",
-    re.IGNORECASE,
-)
 
 
 def compile_platinum_query(view_sql: str, read_sql: str, sources: Sequence[tuple[str, str]]) -> str:
-    """Bind gold aliases in ``view_sql`` and place ``read_sql`` on top of that view.
+    """Bind the declared sources as CTEs and place ``read_sql`` on top of the view.
 
     Args:
-        view_sql: SELECT that defines the platinum relation.
+        view_sql: SELECT that defines the platinum relation. It names sources by alias.
         read_sql: SELECT that names ``platinum``.
         sources: ``(alias, gold dataset id)`` pairs the view may read.
 
@@ -31,22 +52,34 @@ def compile_platinum_query(view_sql: str, read_sql: str, sources: Sequence[tuple
         One ``WITH platinum AS ( ... ) SELECT ...`` statement.
 
     Raises:
-        ReadError: The view, the read, or a source reference breaks the contract.
+        ReadError: The view or the read is empty, or a source alias or id is not usable.
     """
-    view = view_sql.strip().rstrip(";")
-    read = read_sql.strip().rstrip(";")
+    view = view_sql.strip().rstrip(";").strip()
+    read = read_sql.strip().rstrip(";").strip()
     if not view:
         raise ReadError(message="The view SQL is required.")
     if not read:
         raise ReadError(message="SQL is required.")
 
-    validated = _validated_sources(sources)
-    bound = _bind_sources(view, validated)
-    _guard_read(read, [alias for alias, _dataset_id in validated])
-    return f"WITH platinum AS (\n{bound}\n)\n{read}"
+    bound = ", ".join(f'"{alias}" AS (SELECT * FROM gold."{dataset_id}")' for alias, dataset_id in _validated(sources))
+    return f"WITH platinum AS (\nWITH {bound}\nSELECT * FROM (\n{view}\n) AS v\n)\n{read}"
 
 
-def _validated_sources(sources: Sequence[tuple[str, str]]) -> list[tuple[str, str]]:
+def declared_datasets(sources: Sequence[tuple[str, str]]) -> set[str]:
+    """Names fetch reports for the declared sources, such as ``gold.<dataset id>``.
+
+    Fetch lower-cases the names it reports, so these are lower case too.
+    """
+    return {f"gold.{dataset_id}".lower() for _alias, dataset_id in _validated(sources)}
+
+
+def undeclared_datasets(reported: Iterable[str], allowed: Iterable[str]) -> list[str]:
+    """Names in ``reported`` that are not in ``allowed``, compared without case, sorted."""
+    permitted = {name.lower() for name in allowed}
+    return sorted({name.lower() for name in reported} - permitted)
+
+
+def _validated(sources: Sequence[tuple[str, str]]) -> list[tuple[str, str]]:
     if not sources:
         raise ReadError(message="A platinum view needs at least one gold source.")
 
@@ -61,79 +94,8 @@ def _validated_sources(sources: Sequence[tuple[str, str]]) -> list[tuple[str, st
             raise ReadError(message=f"Source alias '{alias}' is declared more than once.")
         if not str(dataset_id).strip():
             raise ReadError(message=f"Source '{alias}' needs a gold dataset id.")
+        if not _ID.fullmatch(str(dataset_id)):
+            raise ReadError(message=f"Source '{alias}' has a gold dataset id with characters that are not allowed.")
         seen.add(key)
         validated.append((name, str(dataset_id)))
-    validated.sort(key=lambda item: len(item[0]), reverse=True)
     return validated
-
-
-def _bind_sources(sql: str, sources: Sequence[tuple[str, str]]) -> str:
-    bound = sql
-    allowed = {dataset_id.lower() for _alias, dataset_id in sources}
-    for alias, dataset_id in sources:
-        bound = _rewrite_alias(bound, alias, f'gold."{dataset_id}"')
-    if _mentions_bare_gold(bound):
-        raise ReadError(message="Name each gold dataset by its source alias.")
-    _reject_undeclared(bound, allowed, "This view cannot read a dataset that is not one of its sources.")
-    return bound
-
-
-def _guard_read(sql: str, aliases: Sequence[str]) -> None:
-    if _WITH.match(sql):
-        raise ReadError(message="A platinum read is one SELECT from platinum.")
-    if not _references_name(sql, "platinum"):
-        raise ReadError(message="A platinum read must select from platinum.")
-    if _mentions_bare_gold(sql):
-        raise ReadError(message="Name gold datasets in the view, not in the read.")
-    _reject_undeclared(sql, set(), "Name gold datasets in the view, not in the read.")
-    for alias in aliases:
-        if _references_name(sql, alias):
-            raise ReadError(message="Name gold datasets in the view, not in the read.")
-
-
-def _rewrite_alias(sql: str, alias: str, table: str) -> str:
-    pattern = re.compile(
-        rf"""(?P<literal>'(?:''|[^'])*')"""
-        rf"""|(?P<keyword>\b(?:FROM|JOIN|,)\s+){re.escape(alias)}\b(?!\s*\.)"""
-        rf"""|(?P<qual>\b{re.escape(alias)}\b(?=\s*\.))""",
-        re.IGNORECASE,
-    )
-
-    def replace(match: re.Match[str]) -> str:
-        literal = match.group("literal")
-        if literal is not None:
-            return literal
-        keyword = match.group("keyword")
-        if keyword is not None:
-            return f"{keyword}{table}"
-        return table
-
-    return pattern.sub(replace, sql)
-
-
-def _references_name(sql: str, name: str) -> bool:
-    pattern = re.compile(
-        rf"""(?P<literal>'(?:''|[^'])*')"""
-        rf"""|(?P<keyword>\b(?:FROM|JOIN|,)\s+){re.escape(name)}\b(?!\s*\.)"""
-        rf"""|(?P<qual>\b{re.escape(name)}\b(?=\s*\.))""",
-        re.IGNORECASE,
-    )
-    return any(match.group("literal") is None for match in pattern.finditer(sql))
-
-
-def _mentions_bare_gold(sql: str) -> bool:
-    pattern = re.compile(
-        r"""(?P<literal>'(?:''|[^'])*')|(?P<keyword>\b(?:FROM|JOIN|,)\s+)gold\b(?!\s*\.)""",
-        re.IGNORECASE,
-    )
-    return any(match.group("keyword") is not None for match in pattern.finditer(sql))
-
-
-def _reject_undeclared(sql: str, allowed: set[str], message: str) -> None:
-    for match in _QUOTED.finditer(sql):
-        if match.group("schema") is None:
-            continue
-        schema = match.group("schema").lower()
-        name = match.group("name").replace('""', '"').lower()
-        if schema != "gold" or name not in allowed:
-            raise ReadError(message=message)

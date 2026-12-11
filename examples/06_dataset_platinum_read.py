@@ -38,8 +38,8 @@ load_dotenv()
 Logger.configure(level=logging.DEBUG)
 logger = Logger.get_logger(__name__)
 
-ACCOUNTS = UUID("<>")
-TRANSACTIONS = UUID("<>")
+ACCOUNTS = UUID(os.environ["AIC_ACCOUNTS_DATASET_ID"])
+TRANSACTIONS = UUID(os.environ["AIC_TRANSACTIONS_DATASET_ID"])
 
 
 def main() -> None:

@@ -7,6 +7,17 @@ Read-only view over AIC gold datasets, executed by the fetch API.
 A gold dataset is one entity. A platinum dataset declares the gold
 datasets it may read, the SELECT that joins them, and the grain of that
 result. ``read()`` posts the caller's SELECT on top of that view.
+
+A platinum dataset stores no data. Every ``read()`` is a live query against
+fetch, run with the caller's own grants. This module does not parse SQL.
+Fetch does, and it decides what a statement may do. Before the first page,
+``read()`` asks fetch which datasets the statement touches
+(``POST /query/validate/``) and fails if it reads a dataset the definition
+does not declare. That keeps the declared sources true, so a platinum
+dataset cannot read another platinum view, but it is not access control:
+grants belong to fetch. A read may also name a declared gold dataset
+directly. This module cannot tell that apart from the view's own use of it
+without parsing SQL, which is left to fetch.
 """
 
 from dataclasses import dataclass, field
@@ -25,7 +36,7 @@ from ...linked_service.identity import AICIdentityLinkedService
 from ...serde.deserializer import FetchQueryDeserializer
 from .utils.frame import concat
 from .utils.sql import has_order_by, statement
-from .utils.view import compile_platinum_query
+from .utils.view import compile_platinum_query, declared_datasets, undeclared_datasets
 
 logger = Logger.get_logger(__name__, package=True)
 
@@ -120,8 +131,10 @@ class AICPlatinumDataset(
     def read(self) -> None:
         """Post the view and the caller's SELECT, and assign this call's result to ``output``.
 
-        The statement sent to fetch is ``WITH platinum AS ( <view> ) <read>``.
-        Source aliases in the view become ``gold."<dataset id>"``. Fetch stops
+        The statement sent to fetch is ``WITH platinum AS ( <view> ) <read>``,
+        where each source alias is a CTE over ``gold."<dataset id>"`` inside
+        ``platinum``. Before the first page, fetch is asked what the statement
+        reads (see ``_validate``). Fetch stops
         a response at 100_000 rows or 8 MiB, and this call follows truncated
         pages. On a resumed read, ``output`` holds only the pages from the
         saved offset; the caller keeps earlier pages. Keep the same view and
@@ -134,6 +147,7 @@ class AICPlatinumDataset(
         Raises:
             ReadError: The view, the read, or a page fetch breaks the contract.
         """
+        self.output = concat([])
         if self.settings.read is None or not self.settings.read.sql.strip():
             raise ReadError(message="SQL is required.")
 
@@ -145,13 +159,20 @@ class AICPlatinumDataset(
         offset = 0
         saved = self.checkpoint.get("pagination")
         if isinstance(saved, dict):
-            offset = int(saved.get("offset", 0) or 0)
+            try:
+                offset = int(saved.get("offset", 0) or 0)
+            except (TypeError, ValueError) as exc:
+                raise ReadError(message="The saved pagination offset is not a number.") from exc
+            if offset < 0:
+                raise ReadError(message="The saved pagination offset is negative.")
+        ordered = has_order_by(self.settings.read.sql)
+        self._validate(sql, columns=offset == 0)
 
         frames = []
         warned = False
         try:
             while True:
-                if offset > 0 and not warned and not has_order_by(sql):
+                if offset > 0 and not warned and not ordered:
                     logger.warning(
                         "Read continues at OFFSET %s without ORDER BY. "
                         "Fetch does not keep a stable row order, so pages can skip or repeat rows.",
@@ -208,13 +229,46 @@ class AICPlatinumDataset(
         """Release the identity session."""
         self.linked_service.close()
 
+    def _validate(self, sql: str, *, columns: bool) -> None:
+        """Ask fetch what the statement touches, before any page is read.
+
+        Fetch reads file metadata, not rows. It rejects an unknown dataset or
+        column and answers the datasets the statement reads. Those must all be
+        declared sources. On a fresh read, with ``columns``, every
+        ``primary_key_fields`` entry must also be a column of the view. A
+        resumed read repeats the dataset check, because the settings may have
+        changed since the checkpoint, and skips the column check.
+        """
+        sources = [(source.alias, str(source.dataset_id)) for source in self.settings.sources]
+        reported = self._describe(sql).get("datasets")
+        if not isinstance(reported, list) or not all(isinstance(name, str) for name in reported):
+            raise ReadError(message="Fetch validation returned no dataset list.")
+        extra = undeclared_datasets(reported, declared_datasets(sources))
+        if extra:
+            raise ReadError(message=f"The statement reads datasets it does not declare: {', '.join(extra)}.")
+        if columns and self.settings.primary_key_fields:
+            view_sql = compile_platinum_query(self.settings.view.sql, "SELECT * FROM platinum", sources)
+            found = self._describe(view_sql).get("columns")
+            if not isinstance(found, list):
+                raise ReadError(message="Fetch validation returned no column list.")
+            names = {str(column.get("name", "")).lower() for column in found if isinstance(column, dict)}
+            missing = [field for field in self.settings.primary_key_fields if field.lower() not in names]
+            if missing:
+                raise ReadError(message=f"primary_key_fields are not columns of the view: {', '.join(missing)}.")
+
+    def _describe(self, sql: str) -> dict[str, Any]:
+        return self._post("/query/validate/", sql, self._headers(fresh=False))
+
     def _query(self, sql: str) -> dict[str, Any]:
         fresh = bool(self.settings.read and self.settings.read.fresh)
+        return self._post("/query/", sql, self._headers(fresh))
+
+    def _post(self, path: str, sql: str, headers: dict[str, str]) -> dict[str, Any]:
         try:
             response = self.linked_service.connection.post(
-                url=f"{self.settings.url.rstrip('/')}/query/",
+                url=f"{self.settings.url.rstrip('/')}{path}",
                 json={"sql": sql},
-                headers=self._headers(fresh),
+                headers=headers,
             )
         except ResourceException as exc:
             raise ReadError(message=exc.message, status_code=exc.status_code, details=exc.details) from exc
