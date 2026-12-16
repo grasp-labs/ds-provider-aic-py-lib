@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ds-provider-aic-py-lib"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 description = "DS package for ds-provider-aic-py-lib"
 dependencies = [
     "ds-resource-plugin-py-lib>=0.1.2,<1.0.0",
