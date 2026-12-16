@@ -121,6 +121,10 @@ class AICGoldDataset(
     deserializer: FetchQueryDeserializer = field(default_factory=FetchQueryDeserializer)
     """Materializes one fetch query page."""
 
+    def __post_init__(self) -> None:
+        """Always use the fetch query deserializer."""
+        self.deserializer = FetchQueryDeserializer()
+
     @property
     def type(self) -> ResourceType:
         """Resource type discriminator."""

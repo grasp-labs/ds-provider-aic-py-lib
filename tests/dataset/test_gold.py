@@ -26,6 +26,7 @@ from ds_provider_aic_py_lib.linked_service.identity import (
     AICIdentityLinkedServiceSettings,
     AICIdentityOAuth2AuthSettings,
 )
+from ds_provider_aic_py_lib.serde.deserializer import FetchQueryDeserializer
 
 DATASET_ID = UUID("5003105c-8a84-5f77-ab74-5e57003112b8")
 
@@ -370,3 +371,58 @@ def test_type_and_checkpoint_support() -> None:
     assert dataset.type == ResourceType.DATASET_GOLD
     assert dataset.supports_checkpoint is True
     assert dataset.serializer is None
+
+
+def test_deserialize_with_null_deserializer_restores_default_and_reads() -> None:
+    """Payloads with explicit ``deserializer: null`` still construct a working default deserializer."""
+    payload = {
+        "id": str(DATASET_ID),
+        "name": "employees",
+        "version": "v1.0.0",
+        "linked_service": {
+            "id": "3c0ff9f2-b261-5cb2-b46c-1e5d9672a754",
+            "name": "aic-identity",
+            "version": "v1.0.0",
+            "settings": {
+                "auth_type": AuthType.OAUTH2.value,
+                "oauth2": {"client_id": "client", "client_secret": "secret"},
+            },
+        },
+        "settings": {
+            "publish_mode": PublishMode.UPSERT.value,
+            "primary_key_fields": ["employee_id"],
+            "ordering_field": "updated_at",
+            "history_mode": HistoryMode.SCD2.value,
+            "partition_keys": ["code"],
+            "read": {"sql": "SELECT n FROM gold"},
+        },
+        "serializer": None,
+        "deserializer": None,
+    }
+
+    dataset = AICGoldDataset.deserialize(payload)
+    assert isinstance(dataset.deserializer, FetchQueryDeserializer)
+
+    dataset.linked_service._session = MagicMock()
+    dataset.linked_service.connection.post.return_value = _response(_page([[1], [2]], truncated=False))
+    dataset.read()
+
+    assert dataset.output["n"].tolist() == [1, 2]
+
+
+def test_post_init_always_sets_fetch_query_deserializer() -> None:
+    """The provider owns the deserializer and always overrides it in ``__post_init__``."""
+    dataset = AICGoldDataset(
+        id=DATASET_ID,
+        name="employees",
+        version="v1.0.0",
+        linked_service=_service(),
+        settings=AICGoldDatasetSettings(
+            publish_mode=PublishMode.UPSERT,
+            primary_key_fields=["employee_id"],
+            history_mode=HistoryMode.SCD2,
+            partition_keys=["code"],
+        ),
+        deserializer=None,  # type: ignore[arg-type]
+    )
+    assert isinstance(dataset.deserializer, FetchQueryDeserializer)
